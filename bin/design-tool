@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+"""design-tool — deterministic prep, validation, parallel-wave planner, and approval handoff for modules/design/.
+
+Subcommands:
+  design-tool prep    --feature-dir DIR [--repo PATH] [--json]
+      Validates config (when agora.json exists), locates the authoritative upstream requirement
+      artifact (outputs/spec.md > prd_final.md > requirement.md > inputs/requirements.md > inputs/source-*.md),
+      extracts requirement IDs (FR-N / REQ-N / PRD-N), runs context-audit --strict when
+      docs/agora/context exists, ensures outputs/units/ exists, and prints a compact summary.
+
+  design-tool check   --feature-dir DIR [--repo PATH] [--write-waves] [--json]
+      Mechanically validates outputs/design.md and outputs/units/unit-*.md before any model review:
+        1. Required sections in outputs/design.md (and rejects placeholder Execution waves unless --write-waves)
+        2. Strict unit filenames (unit-NN.md / unit-00.md; rejects malformed .md files in outputs/units/)
+        3. Required unit fields: Depends on, Files, Shared state, Interfaces (Consumes/Produces), Verify
+        4. Cited existing files (Modify: lines unless created by an ancestor, and path:line citations
+           including extensionless paths like bin/foo:12) exist and have valid line bounds
+        5. Canonical repo-relative path normalization (incl. symlinks) before overlap checks
+        6. No dependency cycles (Kahn topological sort)
+        7. Upstream FR-N / REQ-N / PRD-N coverage across design.md + units/
+        8. Computes safe execution waves: parallel [P] iff dependency-free, file-disjoint, and
+           Shared state == none; sequential otherwise. With --write-waves, writes them into design.md.
+
+  design-tool approve --feature-dir DIR [--repo PATH] [--json]
+      Runs check --write-waves, writes outputs/design-approved.json, exports SDD-compatible
+      outputs/tasks/task-NN.md (verified against bin/plan-graph --strict when present), and
+      advances agora.json stage to "implement" for SDD features.
+
+Exit: 0 pass · 1 check failures · 2 usage or missing target.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin")
+
+REQ_ID_RE = re.compile(r"\b((?:FR|REQ|PRD)-\d+)\b")
+UNIT_FILE_RE = re.compile(r"^unit-(\d{2,3})\.md$")
+UNIT_ID_RE = re.compile(r"\b(unit-\d{2,3})\b", re.I)
+# Matches `path/to/file.ext:12`, `path/to/file.ext:12-20`, extensionless `bin/tool:12`,
+# and root-level files with alpha extension like `README.md:10` (avoiding IP:port like `127.0.0.1:8080`).
+FILE_CITE_RE = re.compile(
+    r"`((?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_.-]*)):(\d+)(?:-(\d+))?`"
+)
+GENERATED_TASK_MARKER = "<!-- generated-by: design-tool -->"
+BACKTICK_PATH_RE = re.compile(r"`([^`\s]+)`")
+FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+
+VALID_SHARED_TOKENS = {"none", "db", "port", "fixture", "container"}
+VAGUE_VERIFY_RE = re.compile(r"^(tbd|todo|none|n/a|run tests|tests pass|\.+)$", re.I)
+PLACEHOLDER_WAVES_RE = re.compile(r"\b(tbd|todo|pending|placeholder)\b", re.I)
+PY_STUB_LINE_RE = re.compile(r"^\s*(?:(?:async\s+)?(?:def|class)\b|\)\s*->)")
+# Flags unexpanded placeholder ellipses like `"X-RateLimit-Limit": ...`, `"X-Limit": "..."`,
+# `- Produces: ...`, `- **Produces:** ...`, `- Produces: \`...\``, or `X-RateLimit-Limit: ...`,
+# while skipping Python signature stubs (`def`/`class`/wrapped `) -> Type: ...`) and generics (`Callable[..., T]`).
+ELLIPSIS_VALUE_RE = re.compile(
+    r"(?:[\"'][^\"'\n]+[\"']|\*{0,2}\b(?:Produces|Consumes|Returns|Format|Headers?|Payload|Body|Response|Errors?|Schema|Default|X-[A-Za-z0-9-]+)\*{0,2})\s*:\s*\*{0,2}\s*[`\"']?\.\.\.[`\"']?(?=[ \t]*(?:[,}\])`;]|//|#|\(|$))",
+    re.I,
+)
+
+
+def find_placeholder_ellipses(text):
+    hits = []
+    for line in text.splitlines():
+        if PY_STUB_LINE_RE.match(line):
+            continue
+        for m in ELLIPSIS_VALUE_RE.finditer(line):
+            hits.append(m.group(0).strip())
+    return hits
+
+DESIGN_SECTION_GROUPS = [
+    ("Goal", ("goal", "goals")),
+    ("Current state", ("current state", "grounded current state", "codebase findings")),
+    ("Approach", ("approach", "proposed design")),
+    ("Interfaces", ("interfaces", "data shape", "interfaces and data shape")),
+    ("Review focus", ("review focus", "edge cases", "failure modes")),
+    ("Execution waves", ("execution waves", "units")),
+]
+
+
+def find_repo_root(feature_dir, explicit_repo=None):
+    if explicit_repo:
+        return os.path.abspath(explicit_repo)
+    cur = os.path.abspath(feature_dir)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return os.getcwd()
+        cur = parent
+
+
+def canonical_repo_path(rel_path, repo):
+    """Resolve a repo-relative path (including symlink + `..` + nonexistent suffix) to canonical relative form."""
+    cleaned = rel_path.strip().strip("`'\"").rstrip(",;")
+    cleaned = re.sub(r":\d+(?:-\d+)?$", "", cleaned)
+    if not cleaned:
+        return ""
+    repo_real = os.path.realpath(repo)
+    raw_joined = cleaned if os.path.isabs(cleaned) else os.path.join(repo_real, cleaned)
+    # os.path.realpath walks component-by-component, resolving symlinks before collapsing `..`
+    resolved = os.path.realpath(raw_joined)
+    try:
+        rel = os.path.relpath(resolved, repo_real)
+    except ValueError:
+        rel = os.path.normpath(cleaned)
+    return rel.replace("\\", "/")
+
+
+def find_upstream_files(feature_dir):
+    found = []
+    candidates = [
+        os.path.join("outputs", "spec.md"),
+        os.path.join("outputs", "prd_final.md"),
+        os.path.join("outputs", "requirement.md"),
+        os.path.join("outputs", "code_facts.md"),
+        os.path.join("outputs", "questions.md"),
+        os.path.join("inputs", "design.md"),
+        os.path.join("inputs", "requirements.md"),
+    ]
+    for rel in candidates:
+        full = os.path.join(feature_dir, rel)
+        if os.path.isfile(full):
+            found.append(rel)
+    inputs_dir = os.path.join(feature_dir, "inputs")
+    if os.path.isdir(inputs_dir):
+        for fn in sorted(os.listdir(inputs_dir)):
+            if fn.startswith("source-") and fn.endswith(".md"):
+                found.append(os.path.join("inputs", fn))
+    return found
+
+
+def extract_req_ids(feature_dir):
+    """Select authoritative requirement artifact(s) consistently for both prep and check."""
+    for rel in (
+        "outputs/spec.md",
+        "outputs/prd_final.md",
+        "outputs/requirement.md",
+        "inputs/requirements.md",
+    ):
+        full = os.path.join(feature_dir, rel)
+        if os.path.isfile(full):
+            text = open(full, encoding="utf-8").read()
+            ids = sorted(set(REQ_ID_RE.findall(text)), key=lambda x: (x.split("-")[0], int(x.split("-")[1])))
+            return rel, ids
+    inputs_dir = os.path.join(feature_dir, "inputs")
+    if os.path.isdir(inputs_dir):
+        sources = [fn for fn in sorted(os.listdir(inputs_dir)) if fn.startswith("source-") and fn.endswith(".md")]
+        if sources:
+            combined = "\n".join(open(os.path.join(inputs_dir, fn), encoding="utf-8").read() for fn in sources)
+            ids = sorted(set(REQ_ID_RE.findall(combined)), key=lambda x: (x.split("-")[0], int(x.split("-")[1])))
+            return "inputs/source-*.md", ids
+    return None, []
+
+
+def run_optional_cmd(cmd, cwd=None):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, "", str(e)
+
+
+def cmd_prep(args):
+    fdir = os.path.abspath(args.feature_dir)
+    if not os.path.isdir(fdir):
+        print(f"error: feature directory not found: {fdir}", file=sys.stderr)
+        return 2
+    repo = find_repo_root(fdir, args.repo)
+    os.makedirs(os.path.join(fdir, "outputs", "units"), exist_ok=True)
+
+    agora_json = os.path.join(fdir, "agora.json")
+    config_info = {"present": os.path.isfile(agora_json), "valid": True, "detail": ""}
+    if config_info["present"] and os.path.isfile(os.path.join(BIN, "resolve-config")):
+        rc, out, err = run_optional_cmd(
+            [os.path.join(BIN, "resolve-config"), "--feature-dir", fdir, "--validate"],
+            cwd=repo,
+        )
+        config_info["valid"] = rc == 0
+        config_info["detail"] = out if rc == 0 else (err or out)
+
+    context_dir = os.path.join(repo, "docs", "agora", "context")
+    context_audit = {"ran": False, "clean": True, "summary": []}
+    if os.path.isdir(context_dir) and os.path.isfile(os.path.join(BIN, "context-audit")):
+        rc, out, err = run_optional_cmd(
+            [os.path.join(BIN, "context-audit"), "--rules-dir", context_dir, "--repo", repo, "--strict"],
+            cwd=repo,
+        )
+        context_audit["ran"] = True
+        context_audit["clean"] = rc == 0
+        context_audit["summary"] = [ln for ln in (out or err).splitlines() if ln.strip()][:12]
+
+    upstream = find_upstream_files(fdir)
+    primary_req, req_ids = extract_req_ids(fdir)
+
+    out_data = {
+        "feature_dir": fdir,
+        "repo": repo,
+        "upstream_files": upstream,
+        "primary_requirement": primary_req,
+        "requirement_ids": req_ids,
+        "config": config_info,
+        "context_audit": context_audit,
+        "units_dir": os.path.join(fdir, "outputs", "units"),
+    }
+
+    if args.json:
+        print(json.dumps(out_data, indent=2))
+        return 0 if config_info["valid"] else 1
+
+    print(f"PREP: {fdir}")
+    print(f"  repo: {repo}")
+    print(f"  upstream: {', '.join(upstream) if upstream else 'none'}")
+    if primary_req:
+        print(f"  requirement_ids ({primary_req}): {', '.join(req_ids) if req_ids else 'none'}")
+    if config_info["present"]:
+        print(f"  config: {'ok' if config_info['valid'] else 'INVALID — ' + config_info['detail']}")
+    if context_audit["ran"]:
+        print(f"  context_audit: {'ok' if context_audit['clean'] else 'FINDINGS'}")
+        if not context_audit["clean"]:
+            for ln in context_audit["summary"]:
+                print(f"    {ln}")
+    print(f"  units_dir: {out_data['units_dir']}")
+    return 0 if config_info["valid"] else 1
+
+
+SUB_ACTION_RE = re.compile(r"^\s*[-*]\s+\*{0,2}(?:Create|Modify|Test|Delete|Consumes|Produces)(?:\s*:|\*{2}\s*:)", re.I)
+
+
+def extract_field_block(text, field_name):
+    """Extract value on same line as `- **Field:** val` or `**Field:** val` plus sub-bullets."""
+    lines = text.splitlines()
+    pat = re.compile(rf"^\s*(?:[-*]\s+)?\*\*{re.escape(field_name)}:?\*\*:?\s*(.*)$", re.I)
+    for idx, line in enumerate(lines):
+        m = pat.match(line)
+        if m:
+            first = m.group(1).strip()
+            subs = []
+            j = idx + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    break
+                if re.match(r"^\s*#{1,6}\s", nxt):
+                    break
+                is_indented = nxt.startswith(("  ", "\t"))
+                is_top_field = bool(re.match(r"^\s*(?:[-*]\s+)?\*\*[A-Za-z ]+:?\*\*:?", nxt))
+                if is_top_field and not is_indented and not SUB_ACTION_RE.match(nxt):
+                    break
+                if is_indented or (not first and re.match(r"^[-*]\s+", nxt)):
+                    subs.append(nxt.strip())
+                    j += 1
+                else:
+                    break
+            return True, first, subs
+    return False, "", []
+
+
+def parse_files_field(first, subs, repo):
+    all_files = []
+    create_files = []
+    modify_files = []
+    test_files = []
+    raw_lines = ([first] if first else []) + subs
+    for line in raw_lines:
+        is_create = bool(re.match(r"^[-*]?\s*\*{0,2}Create\s*:?\*{0,2}\s*:", line, re.I) or re.match(r"^[-*]?\s*\*{0,2}Create:\*{0,2}", line, re.I))
+        is_modify = bool(re.match(r"^[-*]?\s*\*{0,2}Modify\s*:?\*{0,2}\s*:", line, re.I) or re.match(r"^[-*]?\s*\*{0,2}Modify:\*{0,2}", line, re.I))
+        is_test = bool(re.match(r"^[-*]?\s*\*{0,2}Test\s*:?\*{0,2}\s*:", line, re.I) or re.match(r"^[-*]?\s*\*{0,2}Test:\*{0,2}", line, re.I))
+        bt = BACKTICK_PATH_RE.findall(line)
+        items = bt if bt else [
+            part for part in re.sub(r"^[-*]?\s*\*{0,2}(?:Create|Modify|Test|Delete)\s*:?\*{0,2}\s*:?\s*", "", line, flags=re.I).split(",")
+            if "/" in part and " " not in part.strip()
+        ]
+        for item in items:
+            raw = item.strip().strip("`'\"").rstrip(",;")
+            if not raw or raw.lower() == "none" or any(c in raw for c in "<>*$"):
+                continue
+            cp = canonical_repo_path(raw, repo)
+            if not cp:
+                continue
+            all_files.append(cp)
+            if is_create:
+                create_files.append(cp)
+            elif is_modify:
+                modify_files.append(cp)
+            elif is_test:
+                test_files.append(cp)
+    return (
+        sorted(set(all_files)),
+        sorted(set(create_files)),
+        sorted(set(modify_files)),
+        sorted(set(test_files)),
+    )
+
+
+def parse_unit(path, repo):
+    text = open(path, encoding="utf-8").read()
+    fn = os.path.basename(path)
+    m = UNIT_FILE_RE.match(fn)
+    uid = f"unit-{m.group(1)}" if m else fn[:-3]
+    errors = []
+    warnings = []
+
+    title_m = re.search(r"^#\s+(.+)$", text, re.M)
+    title = title_m.group(1).strip() if title_m else uid
+
+    has_dep, dep_first, dep_subs = extract_field_block(text, "Depends on")
+    deps = []
+    if not has_dep:
+        errors.append(f"{uid}: missing `Depends on:` field")
+    else:
+        dep_text = " ".join([dep_first] + dep_subs).strip()
+        if not dep_text:
+            errors.append(f"{uid}: empty `Depends on:` field (write `none` or unit IDs)")
+        elif dep_text.lower() not in ("none", "none."):
+            deps = sorted(set(x.lower() for x in UNIT_ID_RE.findall(dep_text)))
+            if not deps:
+                errors.append(f"{uid}: `Depends on:` must be `none` or `unit-NN` IDs (got {dep_text!r})")
+
+    has_files, f_first, f_subs = extract_field_block(text, "Files")
+    files, create_files, modify_files, test_files = [], [], [], []
+    if not has_files:
+        errors.append(f"{uid}: missing `Files:` field")
+    else:
+        files, create_files, modify_files, test_files = parse_files_field(f_first, f_subs, repo)
+        if not files:
+            errors.append(f"{uid}: `Files:` lists no file paths")
+
+    has_not_in, ni_first, ni_subs = extract_field_block(text, "Not in this unit")
+    not_in = " ".join([ni_first] + ni_subs).strip() if has_not_in else "none"
+
+    has_state, s_first, s_subs = extract_field_block(text, "Shared state")
+    shared_tokens = []
+    if not has_state:
+        errors.append(f"{uid}: missing `Shared state:` field (`none` | `db` | `port` | `fixture` | `container`)")
+    else:
+        raw_s = " ".join([s_first] + s_subs).split("#")[0]
+        raw_s = re.sub(r"\([^)]*\)", "", raw_s).strip().lower().replace("`", "")
+        toks = [t.strip() for t in re.split(r"[,;/\s]+", raw_s) if t.strip()]
+        if not toks:
+            errors.append(f"{uid}: empty `Shared state:` field")
+        else:
+            bad = [t for t in toks if t not in VALID_SHARED_TOKENS]
+            if bad:
+                errors.append(f"{uid}: invalid `Shared state:` token(s) {bad}; allowed: {sorted(VALID_SHARED_TOKENS)}")
+            elif "none" in toks and len(toks) > 1:
+                errors.append(f"{uid}: `Shared state:` cannot combine `none` with {toks}")
+            else:
+                shared_tokens = toks
+
+    has_iface, i_first, i_subs = extract_field_block(text, "Interfaces")
+    if not has_iface:
+        errors.append(f"{uid}: missing `Interfaces:` field (`Consumes:` and `Produces:`)")
+    else:
+        iblock = "\n".join([i_first] + i_subs)
+        if not re.search(r"\bConsumes\s*:", iblock, re.I):
+            errors.append(f"{uid}: `Interfaces:` missing `Consumes:`")
+        if not re.search(r"\bProduces\s*:", iblock, re.I):
+            errors.append(f"{uid}: `Interfaces:` missing `Produces:`")
+
+    has_verify, v_first, v_subs = extract_field_block(text, "Verify")
+    verify_cmd = ""
+    if not has_verify:
+        errors.append(f"{uid}: missing `Verify:` command")
+    else:
+        verify_cmd = " ".join([v_first] + v_subs).strip().strip("`")
+        if not verify_cmd or VAGUE_VERIFY_RE.match(verify_cmd):
+            errors.append(f"{uid}: `Verify:` must be a concrete test command (got {verify_cmd!r})")
+
+    has_behavior = False
+    for bname in ("Behavior and edge cases", "Behavior", "Edge cases"):
+        ok_b, bf, bs = extract_field_block(text, bname)
+        if ok_b and (bf or bs):
+            has_behavior = True
+            break
+    if not has_behavior:
+        warnings.append(f"{uid}: missing or empty `Behavior and edge cases:` bullets")
+
+    has_tests = False
+    for tname in ("Tests", "Test cases"):
+        ok_t, tf, ts = extract_field_block(text, tname)
+        if ok_t and (tf or ts):
+            has_tests = True
+            break
+    if not has_tests:
+        warnings.append(f"{uid}: missing or empty `Tests:` assertions")
+
+    for hit in find_placeholder_ellipses(text):
+        errors.append(f"{uid}: placeholder ellipsis in contract (`{hit}`); specify the exact value or format")
+
+    for blk in FENCE_RE.findall(text):
+        nlines = len(blk.splitlines())
+        if nlines > 50:
+            warnings.append(f"{uid}: contains a {nlines}-line code block (keep units focused on interfaces/tests, not full bodies)")
+
+    return {
+        "id": uid,
+        "title": title,
+        "path": path,
+        "text": text,
+        "depends_on": deps,
+        "files": files,
+        "create_files": create_files,
+        "modify_files": modify_files,
+        "test_files": test_files,
+        "not_in": not_in,
+        "shared_state": shared_tokens,
+        "verify": verify_cmd,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def compute_ancestors(units_by_id):
+    anc = {uid: set() for uid in units_by_id}
+    changed = True
+    while changed:
+        changed = False
+        for uid, u in units_by_id.items():
+            before = len(anc[uid])
+            for d in u["depends_on"]:
+                if d in units_by_id:
+                    anc[uid].add(d)
+                    anc[uid] |= anc[d]
+            if len(anc[uid]) > before:
+                changed = True
+    return anc
+
+
+def compute_waves(units_by_id):
+    indeg = {uid: 0 for uid in units_by_id}
+    children = {uid: [] for uid in units_by_id}
+    for uid, u in units_by_id.items():
+        for d in u["depends_on"]:
+            if d in units_by_id:
+                indeg[uid] += 1
+                children[d].append(uid)
+
+    waves = []
+    ready = sorted(uid for uid, deg in indeg.items() if deg == 0)
+    while ready:
+        wave_num = len(waves) + 1
+        current = list(ready)
+        next_ready = []
+        for uid in current:
+            for ch in children[uid]:
+                indeg[ch] -= 1
+                if indeg[ch] == 0:
+                    next_ready.append(ch)
+
+        parallel_ok = []
+        serialized = []
+        for uid in current:
+            st = units_by_id[uid]["shared_state"]
+            if st == ["none"]:
+                parallel_ok.append(uid)
+            else:
+                serialized.append({"id": uid, "reason": "shared_state=" + ",".join(st)})
+
+        waves.append({
+            "wave": wave_num,
+            "parallel": parallel_ok,
+            "sequential": serialized,
+        })
+        ready = sorted(next_ready)
+
+    cycle_nodes = sorted(uid for uid, deg in indeg.items() if deg > 0)
+    return waves, cycle_nodes
+
+
+def format_waves_markdown(waves):
+    lines = []
+    for w in waves:
+        parts = []
+        if len(w["parallel"]) > 1:
+            parts.append("[P] " + ", ".join(f"`{u}`" for u in w["parallel"]))
+        elif len(w["parallel"]) == 1:
+            parts.append(f"`{w['parallel'][0]}`")
+        for s in w["sequential"]:
+            parts.append(f"`{s['id']}` (sequential: {s['reason']})")
+        lines.append(f"- Wave {w['wave']}: " + " | ".join(parts))
+    return "\n".join(lines) + "\n"
+
+
+def is_repo_escape(rel_path):
+    return not rel_path or rel_path == ".." or rel_path.startswith("../") or os.path.isabs(rel_path)
+
+
+def update_waves_section(design_path, waves):
+    text = open(design_path, encoding="utf-8").read()
+    body = format_waves_markdown(waves)
+    pat = re.compile(r"^(#{2,3})\s+(?:Execution waves|Units)[^\n]*(?:\n|$)", re.M | re.I)
+    m = pat.search(text)
+    if m:
+        level = len(m.group(1))
+        next_h = re.compile(rf"^#{{1,{level}}}\s", re.M)
+        nxt = next_h.search(text, m.end())
+        tail = text[nxt.start():] if nxt else ""
+        prefix = text[:m.end()]
+        if not prefix.endswith("\n"):
+            prefix += "\n"
+        new_text = prefix + body + ("\n" + tail if tail else "")
+    else:
+        new_text = text.rstrip() + "\n\n## Execution waves\n" + body
+    with open(design_path, "w", encoding="utf-8") as fh:
+        fh.write(new_text.rstrip() + "\n")
+
+
+def extract_section_body(text, aliases):
+    pat = re.compile(r"^#{2,3}\s+(.+?)\s*$", re.M)
+    matches = list(pat.finditer(text))
+    for idx, m in enumerate(matches):
+        h = m.group(1).strip().lower()
+        if any(h == a or h.startswith(a + " ") or h.startswith(a + ":") for a in aliases):
+            start = m.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            return text[start:end].strip()
+    return None
+
+
+def resolve_cited_file(rel_path, fdir, repo):
+    if rel_path.startswith(("outputs/", "inputs/")):
+        return os.path.join(fdir, rel_path)
+    return os.path.join(repo, rel_path)
+
+
+def run_check(fdir, repo, write_waves=False, allow_placeholder_waves=False):
+    design_path = os.path.join(fdir, "outputs", "design.md")
+    units_dir = os.path.join(fdir, "outputs", "units")
+    errors = []
+    warnings = []
+
+    design_text = ""
+    if not os.path.isfile(design_path):
+        errors.append("missing outputs/design.md")
+    else:
+        design_text = open(design_path, encoding="utf-8").read()
+        headings = {
+            m.group(1).strip().lower()
+            for m in re.finditer(r"^#{2,3}\s+(.+?)\s*$", design_text, re.M)
+        }
+        for label, aliases in DESIGN_SECTION_GROUPS:
+            if not any(any(h == a or h.startswith(a + " ") or h.startswith(a + ":") for a in aliases) for h in headings):
+                errors.append(f"outputs/design.md missing `## {label}` section")
+        if not write_waves and not allow_placeholder_waves:
+            wbody = extract_section_body(design_text, ("execution waves", "units"))
+            if wbody is not None and (not wbody or PLACEHOLDER_WAVES_RE.search(wbody)):
+                errors.append("outputs/design.md `## Execution waves` is empty or placeholder (run with `--write-waves` or paste waves)")
+        for blk in FENCE_RE.findall(design_text):
+            nlines = len(blk.splitlines())
+            if nlines > 60:
+                warnings.append(f"outputs/design.md contains a {nlines}-line code block (keep designs concise)")
+        for hit in find_placeholder_ellipses(design_text):
+            errors.append(f"outputs/design.md: placeholder ellipsis in contract (`{hit}`); specify the exact value or format")
+
+    unit_files = []
+    prereq_files = []
+    seen_num_ids = {}
+    if not os.path.isdir(units_dir):
+        errors.append("missing outputs/units/ directory")
+    else:
+        for fn in sorted(os.listdir(units_dir)):
+            if not fn.endswith(".md") or fn == "README.md":
+                continue
+            m = UNIT_FILE_RE.match(fn)
+            if not m:
+                errors.append(f"outputs/units/{fn}: invalid unit filename (expected unit-NN.md, e.g. unit-01.md)")
+                continue
+            num_id = int(m.group(1))
+            if num_id in seen_num_ids:
+                errors.append(
+                    f"outputs/units/{fn}: duplicate numeric unit ID {num_id} (conflicts with {seen_num_ids[num_id]})"
+                )
+                continue
+            seen_num_ids[num_id] = fn
+            full_u = os.path.join(units_dir, fn)
+            if num_id == 0:
+                prereq_files.append(full_u)
+                continue
+            unit_files.append(full_u)
+        if not unit_files:
+            errors.append("no code units found under outputs/units/ (expected unit-01.md, ...)")
+
+    prereq_unit = None
+    if prereq_files:
+        ppath = prereq_files[0]
+        ptext = open(ppath, encoding="utf-8").read()
+        if not ptext.strip():
+            errors.append(f"outputs/units/{os.path.basename(ppath)}: prerequisite unit file is empty")
+        prereq_unit = {
+            "id": os.path.basename(ppath)[:-3],
+            "path": ppath,
+            "text": ptext,
+        }
+
+    parsed = [parse_unit(p, repo) for p in unit_files]
+    units_by_id = {u["id"]: u for u in parsed}
+    for u in parsed:
+        errors.extend(u["errors"])
+        warnings.extend(u["warnings"])
+
+    prereq_id = prereq_unit["id"].lower() if prereq_unit is not None else None
+    for uid, u in units_by_id.items():
+        code_deps = []
+        for d in u["depends_on"]:
+            if d == uid:
+                errors.append(f"{uid}: depends on itself")
+            elif prereq_id and d == prereq_id:
+                continue  # manual prerequisite unit-00 is valid but runs before code waves
+            elif d not in units_by_id:
+                errors.append(f"{uid}: depends on missing unit `{d}`")
+            else:
+                code_deps.append(d)
+        u["depends_on"] = code_deps
+
+    if design_text and units_by_id:
+        known_uids = set(units_by_id)
+        if prereq_id:
+            known_uids.add(prereq_id)
+        scan_text = design_text
+        if write_waves or allow_placeholder_waves:
+            # Execution waves will be rewritten on this pass; ignore stale unit IDs inside it
+            wpat = re.compile(r"^(#{2,3})\s+(?:Execution waves|Units)[^\n]*(?:\n|$)", re.M | re.I)
+            wm = wpat.search(scan_text)
+            if wm:
+                wlevel = len(wm.group(1))
+                wnxt = re.compile(rf"^#{{1,{wlevel}}}\s", re.M).search(scan_text, wm.end())
+                scan_text = scan_text[:wm.start()] + (scan_text[wnxt.start():] if wnxt else "")
+        for cited_u in sorted(set(x.lower() for x in UNIT_ID_RE.findall(scan_text))):
+            if cited_u not in known_uids:
+                errors.append(f"outputs/design.md: references missing unit `{cited_u}`")
+
+    waves, cycle_nodes = compute_waves(units_by_id)
+    if cycle_nodes:
+        errors.append(f"dependency cycle involving: {', '.join(cycle_nodes)}")
+
+    anc = compute_ancestors(units_by_id) if (not cycle_nodes and units_by_id) else {uid: set() for uid in units_by_id}
+
+    def check_file_and_line(rel_path, line_start, line_end, origin):
+        if not rel_path.startswith(("outputs/", "inputs/")):
+            canon = canonical_repo_path(rel_path, repo)
+            if is_repo_escape(canon):
+                errors.append(f"{origin}: path escapes repo root: `{rel_path}`")
+                return
+        full = resolve_cited_file(rel_path, fdir, repo)
+        if not os.path.isfile(full):
+            errors.append(f"{origin}: cited existing file does not exist: `{rel_path}`")
+            return
+        if line_start is not None:
+            total = len(open(full, encoding="utf-8", errors="replace").read().splitlines())
+            if line_end is not None and line_end < line_start:
+                errors.append(f"{origin}: reversed line range `{rel_path}:{line_start}-{line_end}`")
+                return
+            hi = line_end if line_end is not None else line_start
+            if line_start < 1 or hi > total:
+                cite = f"{rel_path}:{line_start}-{line_end}" if line_end is not None else f"{rel_path}:{line_start}"
+                errors.append(f"{origin}: line citation `{cite}` out of bounds (file has {total} lines)")
+
+    if design_text:
+        for rel_path, l1, l2 in FILE_CITE_RE.findall(design_text):
+            check_file_and_line(rel_path, int(l1), int(l2) if l2 else None, "outputs/design.md")
+
+    if prereq_unit is not None:
+        for rel_path, l1, l2 in FILE_CITE_RE.findall(prereq_unit["text"]):
+            check_file_and_line(rel_path, int(l1), int(l2) if l2 else None, prereq_unit["id"])
+
+    for uid, u in units_by_id.items():
+        for rel_path in u["files"]:
+            if is_repo_escape(rel_path):
+                errors.append(f"{uid}: `Files:` path escapes repo root: `{rel_path}`")
+        ancestor_creates = set()
+        for a in anc.get(uid, set()):
+            ancestor_creates.update(units_by_id[a]["create_files"])
+        for rel_path in u["modify_files"]:
+            if is_repo_escape(rel_path) or rel_path in ancestor_creates:
+                continue
+            check_file_and_line(rel_path, None, None, uid)
+        for rel_path in u["create_files"]:
+            if is_repo_escape(rel_path):
+                continue
+            full = os.path.join(repo, rel_path)
+            if os.path.isfile(full):
+                warnings.append(f"{uid}: `Create:` path already exists in repo: `{rel_path}` (use `Modify:` if editing)")
+        for rel_path, l1, l2 in FILE_CITE_RE.findall(u["text"]):
+            check_file_and_line(rel_path, int(l1), int(l2) if l2 else None, uid)
+
+    if not cycle_nodes and units_by_id:
+        uids = sorted(units_by_id)
+        for i in range(len(uids)):
+            for j in range(i + 1, len(uids)):
+                a, b = uids[i], uids[j]
+                if a in anc[b] or b in anc[a]:
+                    continue
+                overlap = sorted(set(units_by_id[a]["files"]) & set(units_by_id[b]["files"]))
+                if overlap:
+                    errors.append(
+                        f"file overlap between independent units {a} and {b}: {', '.join(overlap)} "
+                        f"(add a `Depends on:` edge or split file ownership)"
+                    )
+
+    primary_req, req_ids = extract_req_ids(fdir)
+    if req_ids:
+        combined = design_text + "\n" + "\n".join(u["text"] for u in parsed)
+        missing_reqs = [rid for rid in req_ids if not re.search(rf"\b{re.escape(rid)}\b", combined)]
+        if missing_reqs:
+            errors.append(f"upstream requirements from {primary_req} not referenced in design or units: {', '.join(missing_reqs)}")
+
+    if write_waves and not errors and waves and os.path.isfile(design_path):
+        update_waves_section(design_path, waves)
+
+    return {
+        "status": "pass" if not errors else "fail",
+        "feature_dir": fdir,
+        "repo": repo,
+        "unit_count": len(parsed),
+        "units": parsed,
+        "prereq_unit": prereq_unit,
+        "waves": waves,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def cmd_check(args):
+    fdir = os.path.abspath(args.feature_dir)
+    if not os.path.isdir(fdir):
+        print(f"error: feature directory not found: {fdir}", file=sys.stderr)
+        return 2
+    repo = find_repo_root(fdir, args.repo)
+    res = run_check(fdir, repo, write_waves=args.write_waves)
+    out = {k: v for k, v in res.items() if k not in ("units", "prereq_unit")}
+    ok = res["status"] == "pass"
+
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0 if ok else 1
+
+    print(f"DESIGN-CHECK: {'PASS' if ok else 'FAIL'} ({res['unit_count']} units, {len(res['errors'])} errors, {len(res['warnings'])} warnings)")
+    for e in res["errors"]:
+        print(f"  FAIL: {e}")
+    for w in res["warnings"]:
+        print(f"  WARN: {w}")
+    if res["waves"] and not any("dependency cycle" in e for e in res["errors"]):
+        print("Execution waves:")
+        for line in format_waves_markdown(res["waves"]).splitlines():
+            print("  " + line.lstrip("- "))
+    return 0 if ok else 1
+
+
+def _demote_top_heading(text):
+    return re.sub(r"^#\s+", "##### ", text.strip(), count=1, flags=re.M)
+
+
+def render_sdd_tasks(units, prereq_unit=None):
+    """Render SDD-compatible task-N.md (including task-0.md) contents in memory as {filename: content}."""
+    unit_to_task_num = {}
+    used_nums = set()
+    for idx, u in enumerate(units, 1):
+        m = re.match(r"unit-(\d+)$", u["id"])
+        num = int(m.group(1)) if m else idx
+        if num in used_nums:
+            raise ValueError(f"duplicate numeric task ID {num} for {u['id']}")
+        used_nums.add(num)
+        unit_to_task_num[u["id"]] = num
+
+    file_owners = {}
+    for u in units:
+        for fp in u["files"]:
+            file_owners.setdefault(fp, []).append(u["id"])
+
+    rendered = {}
+    if prereq_unit is not None:
+        pbody = _demote_top_heading(prereq_unit["text"])
+        rendered["task-0.md"] = (
+            f"# Task 0: Pre-implementation checks\n"
+            f"{GENERATED_TASK_MARKER}\n\n"
+            f"**Source unit:** `outputs/units/{prereq_unit['id']}.md`\n\n"
+            f"{pbody}\n"
+        )
+
+    for u in units:
+        num = unit_to_task_num[u["id"]]
+        rows = []
+        for fp in u["files"]:
+            action = "Create" if fp in u["create_files"] else ("Modify" if fp in u["modify_files"] else "Create/Modify")
+            rows.append(f"| `{fp}` | {action} | Owned by `{u['id']}` |")
+        shared_for_u = [fp for fp in u["files"] if len(file_owners.get(fp, [])) > 1]
+        not_in_parts = []
+        if u["not_in"] and u["not_in"].lower() != "none":
+            not_in_parts.append(u["not_in"])
+        for fp in shared_for_u:
+            others = [f"task-{unit_to_task_num[o]}" for o in file_owners[fp] if o != u["id"]]
+            delim_pat = re.compile(r"(?<![A-Za-z0-9_./-])" + re.escape(fp) + r"(?![A-Za-z0-9_])")
+            if not delim_pat.search(" ".join(not_in_parts)):
+                not_in_parts.append(f"`{fp}` changes belonging to {', '.join(others)}")
+        not_in_line = "; ".join(not_in_parts) if not_in_parts else "none"
+        task_deps = [f"task-{unit_to_task_num[d]}" for d in u["depends_on"] if d in unit_to_task_num]
+        deps_line = ", ".join(task_deps) if task_deps else "none"
+        body_text = _demote_top_heading(u["text"])
+        rendered[f"task-{num}.md"] = (
+            f"# Task {num}: {u['title']}\n"
+            f"{GENERATED_TASK_MARKER}\n\n"
+            f"**Source unit:** `outputs/units/{u['id']}.md`\n"
+            f"**Depends on:** {deps_line}\n"
+            f"**Shared state:** {', '.join(u['shared_state'])}\n"
+            f"**Not in this task:** {not_in_line}\n\n"
+            f"#### Files to Create / Modify\n\n"
+            f"| File | Action | Notes |\n"
+            f"|---|---|---|\n"
+            + "\n".join(rows)
+            + f"\n\n#### Unit specification\n\n{body_text}\n"
+        )
+    return rendered
+
+
+def export_sdd_tasks(fdir, units, prereq_unit=None, prior_exported=None, rendered=None):
+    """Write SDD-compatible outputs/tasks/task-N.md and reconcile stale generated tasks."""
+    tasks_dir = os.path.join(fdir, "outputs", "tasks")
+    os.makedirs(tasks_dir, exist_ok=True)
+    rendered = rendered if rendered is not None else render_sdd_tasks(units, prereq_unit=prereq_unit)
+
+    exported = []
+    new_rel_set = set()
+    for fn, content in rendered.items():
+        tpath = os.path.join(tasks_dir, fn)
+        with open(tpath, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        rel = os.path.relpath(tpath, fdir)
+        exported.append(rel)
+        new_rel_set.add(os.path.normpath(rel))
+
+    # Reconcile stale generated task files while preserving unrelated hand-authored files
+    stale_candidates = set()
+    for prev_rel in (prior_exported or []):
+        norm_prev = os.path.normpath(prev_rel)
+        if norm_prev.startswith(os.path.join("outputs", "tasks") + os.sep):
+            stale_candidates.add(norm_prev)
+    for fn in sorted(os.listdir(tasks_dir)):
+        if not fn.endswith(".md"):
+            continue
+        full = os.path.join(tasks_dir, fn)
+        if not os.path.isfile(full):
+            continue
+        try:
+            head = open(full, encoding="utf-8", errors="replace").read(512)
+        except OSError:
+            continue
+        if GENERATED_TASK_MARKER in head:
+            stale_candidates.add(os.path.normpath(os.path.relpath(full, fdir)))
+
+    for cand in sorted(stale_candidates):
+        if cand not in new_rel_set:
+            full = os.path.join(fdir, cand)
+            if os.path.isfile(full):
+                os.unlink(full)
+
+    return exported
+
+
+def cmd_approve(args):
+    fdir = os.path.abspath(args.feature_dir)
+    if not os.path.isdir(fdir):
+        print(f"error: feature directory not found: {fdir}", file=sys.stderr)
+        return 2
+    repo = find_repo_root(fdir, args.repo)
+    res = run_check(fdir, repo, write_waves=False, allow_placeholder_waves=True)
+    if res["status"] != "pass":
+        print("DESIGN-APPROVE: REFUSED (design-tool check failed)", file=sys.stderr)
+        for e in res["errors"]:
+            print(f"  FAIL: {e}", file=sys.stderr)
+        return 1
+
+    rendered = render_sdd_tasks(res["units"], prereq_unit=res.get("prereq_unit"))
+
+    # Stage exported tasks in a temp dir and validate with bin/plan-graph --strict BEFORE mutating disk
+    pg_ok = True
+    pg_msg = ""
+    pg_bin = os.path.join(BIN, "plan-graph")
+    if os.path.isfile(pg_bin):
+        with tempfile.TemporaryDirectory() as stage_dir:
+            for fn, content in rendered.items():
+                with open(os.path.join(stage_dir, fn), "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            rc, out, err = run_optional_cmd(
+                [pg_bin, "--plans-dir", stage_dir, "--strict"],
+                cwd=repo,
+            )
+            pg_ok = rc == 0
+            pg_msg = out if rc == 0 else (err or out)
+
+    if not pg_ok:
+        err_payload = {
+            "status": "refused",
+            "reason": "plan-graph --strict failed",
+            "plan_graph_strict": "fail",
+            "detail": pg_msg,
+        }
+        if args.json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print("DESIGN-APPROVE: REFUSED (plan-graph --strict failed)", file=sys.stderr)
+            print(f"  {pg_msg}", file=sys.stderr)
+        return 1
+
+    # Validation passed: now commit waves, tasks, agora.json stage, and design-approved.json
+    design_path = os.path.join(fdir, "outputs", "design.md")
+    if res["waves"] and os.path.isfile(design_path):
+        update_waves_section(design_path, res["waves"])
+
+    approved_path = os.path.join(fdir, "outputs", "design-approved.json")
+    prior_exported = []
+    if os.path.isfile(approved_path):
+        try:
+            prior_exported = json.load(open(approved_path, encoding="utf-8")).get("exported_tasks", [])
+        except (OSError, ValueError):
+            prior_exported = []
+    exported = export_sdd_tasks(
+        fdir,
+        res["units"],
+        prereq_unit=res.get("prereq_unit"),
+        prior_exported=prior_exported,
+        rendered=rendered,
+    )
+
+    stage_updated = False
+    suite = None
+    feature_name = os.path.basename(fdir)
+    agora_path = os.path.join(fdir, "agora.json")
+    if os.path.isfile(agora_path):
+        try:
+            cfg = json.load(open(agora_path, encoding="utf-8"))
+            suite = cfg.get("suite")
+            feature_name = cfg.get("feature") or feature_name
+            if suite == "sdd" and pg_ok:
+                cfg["stage"] = "implement"
+                with open(agora_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, indent=2)
+                    fh.write("\n")
+                stage_updated = True
+        except (OSError, ValueError):
+            pass
+
+    next_cmd = (
+        f"/eureka:sdd-implement {feature_name}"
+        if suite == "sdd"
+        else f"Implement units wave by wave from {os.path.relpath(approved_path, repo)}"
+    )
+
+    record = {
+        "approved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "feature": feature_name,
+        "suite": suite,
+        "stage_updated_to_implement": stage_updated,
+        "plan_graph_strict": "pass" if pg_ok else "fail",
+        "exported_tasks": exported,
+        "next_command": next_cmd,
+        "waves": res["waves"],
+        "units": [
+            {
+                "id": u["id"],
+                "depends_on": u["depends_on"],
+                "files": u["files"],
+                "shared_state": u["shared_state"],
+                "verify": u["verify"],
+            }
+            for u in res["units"]
+        ],
+    }
+    with open(approved_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2)
+        fh.write("\n")
+
+    if args.json:
+        print(json.dumps(record, indent=2))
+        return 0 if pg_ok else 1
+
+    print(f"DESIGN-APPROVED: {approved_path}")
+    print(f"  exported_tasks: {len(exported)} ({', '.join(exported)})")
+    print(f"  plan_graph_strict: {'pass' if pg_ok else 'FAIL — ' + pg_msg}")
+    if stage_updated:
+        print("  agora.json: stage = implement")
+    print(f"  next: {next_cmd}")
+    return 0 if pg_ok else 1
+
+
+def main():
+    p = argparse.ArgumentParser(description="Deterministic prep, check, and approval handoff for modules/design/")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_prep = sub.add_parser("prep", help="Prepare feature dir and report upstream inputs")
+    p_prep.add_argument("--feature-dir", required=True)
+    p_prep.add_argument("--repo", default=None)
+    p_prep.add_argument("--json", action="store_true")
+
+    p_chk = sub.add_parser("check", help="Validate design.md, unit files, and compute waves")
+    p_chk.add_argument("--feature-dir", required=True)
+    p_chk.add_argument("--repo", default=None)
+    p_chk.add_argument("--write-waves", action="store_true", help="Write computed waves into outputs/design.md")
+    p_chk.add_argument("--json", action="store_true")
+
+    p_app = sub.add_parser("approve", help="Record explicit approval, export SDD tasks, and print next step")
+    p_app.add_argument("--feature-dir", required=True)
+    p_app.add_argument("--repo", default=None)
+    p_app.add_argument("--json", action="store_true")
+
+    args = p.parse_args()
+    if args.cmd == "prep":
+        return cmd_prep(args)
+    if args.cmd == "check":
+        return cmd_check(args)
+    return cmd_approve(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

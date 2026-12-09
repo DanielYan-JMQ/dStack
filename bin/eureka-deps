@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""eureka-deps: install and update the plugin's external packages, per device.
+
+The repo stores only deps.json (source, tag, commit). Each package is installed on first
+use into a cache outside the repo:
+
+    ${EUREKA_HOME:-~/.local/share/eureka}/vendor/<name>@<ref>/
+
+Usage:
+    eureka-deps ensure <name>          install if missing; print the package dir on stdout
+    eureka-deps check [<name>] [--force] [--quiet]
+                                       look for a newer tag, at most once per check_updates_every
+    eureka-deps update <name> <tag>    install <tag> and rewrite its pin in deps.json
+    eureka-deps doctor                 one table: packages and required tools
+    eureka-deps path <name>            print the package dir (exit 3 if not installed)
+
+Updates are never applied on their own: `check` only reports. Messages go to stderr, so a
+caller can read the package dir from stdout.
+
+Exit: 0 ok · 2 usage · 3 not installed · 4 install or verify failed · 5 network failure
+Env: EUREKA_HOME (cache root), EUREKA_DEPS_FILE (manifest path, for tests).
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+DEPS_FILE = os.environ.get("EUREKA_DEPS_FILE") or os.path.join(HERE, "..", "deps.json")
+HOME = os.path.expanduser(os.environ.get("EUREKA_HOME") or "~/.local/share/eureka")
+VENDOR = os.path.join(HOME, "vendor")
+STATE = os.path.join(HOME, "state.json")
+MARKER = ".eureka-installed"
+
+
+def say(msg):
+    print("eureka-deps: " + msg, file=sys.stderr)
+
+
+def die(code, msg):
+    say(msg)
+    sys.exit(code)
+
+
+def load_deps():
+    with open(DEPS_FILE) as fh:
+        return json.load(fh)
+
+
+def package(deps, name):
+    pkg = deps.get("packages", {}).get(name)
+    if pkg is None:
+        die(2, "unknown package '%s' (known: %s)" % (name, ", ".join(sorted(deps.get("packages", {})))))
+    return pkg
+
+
+def install_dir(name, ref):
+    return os.path.join(VENDOR, "%s@%s" % (name, ref))
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def installed_commit(path):
+    try:
+        with open(os.path.join(path, MARKER)) as fh:
+            return json.load(fh).get("commit")
+    except (OSError, ValueError):
+        return None
+
+
+def install(name, pkg):
+    """Shallow, sparse clone of one tag; verify the commit; move the subdir into the cache."""
+    dest = install_dir(name, pkg["ref"])
+    if installed_commit(dest) == pkg["commit"]:
+        return dest
+    os.makedirs(VENDOR, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".tmp-%s-" % name, dir=VENDOR)
+    try:
+        say("installing %s %s from %s" % (name, pkg["ref"], pkg["source"]))
+        subdir = pkg.get("subdir") or ""
+        args = ["clone", "--quiet", "--depth", "1", "--branch", pkg["ref"], "--filter=blob:none"]
+        if subdir:
+            args.append("--sparse")
+        r = git(*args, pkg["source"], os.path.join(tmp, "src"))
+        if r.returncode != 0:
+            die(5, "clone failed: %s" % r.stderr.strip())
+        src = os.path.join(tmp, "src")
+        if subdir:
+            r = git("sparse-checkout", "set", subdir, cwd=src)
+            if r.returncode != 0:
+                die(4, "sparse checkout failed: %s" % r.stderr.strip())
+        head = git("rev-parse", "HEAD", cwd=src).stdout.strip()
+        if head != pkg["commit"]:
+            # A moved tag must fail loudly, never install different code.
+            die(4, "%s %s resolves to %s, but deps.json pins %s" % (name, pkg["ref"], head, pkg["commit"]))
+        payload = os.path.join(src, subdir) if subdir else src
+        if not os.path.isdir(payload):
+            die(4, "subdir '%s' not found in %s %s" % (subdir, name, pkg["ref"]))
+        shutil.rmtree(os.path.join(payload, ".git"), ignore_errors=True)
+        with open(os.path.join(payload, MARKER), "w") as fh:
+            json.dump({"name": name, "ref": pkg["ref"], "commit": head, "source": pkg["source"],
+                       "installed": time.strftime("%Y-%m-%dT%H:%M:%S")}, fh)
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        os.rename(payload, dest)
+        say("installed %s %s into %s" % (name, pkg["ref"], dest))
+        return dest
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def parse_interval(text):
+    m = re.fullmatch(r"\s*(\d+)\s*([smhd])\s*", text or "7d")
+    if not m:
+        return 7 * 86400
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def version_key(tag):
+    nums = re.findall(r"\d+", tag)
+    return tuple(int(n) for n in nums)
+
+
+def is_release_tag(tag):
+    return re.fullmatch(r"v?\d+(\.\d+){1,3}", tag) is not None
+
+
+def remote_tags(source):
+    r = git("ls-remote", "--tags", "--refs", source)
+    if r.returncode != 0:
+        return None
+    tags = {}
+    for line in r.stdout.splitlines():
+        sha, ref = line.split("\t", 1)
+        tags[ref.rsplit("/", 1)[-1]] = sha
+    return tags
+
+
+def load_state():
+    try:
+        with open(STATE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(HOME, exist_ok=True)
+    with open(STATE, "w") as fh:
+        json.dump(state, fh, indent=2)
+
+
+def check_one(name, pkg, state, force):
+    """Returns the newer tag, or None. Contacts the remote only when the interval has passed."""
+    entry = state.get(name, {})
+    due = force or time.time() - entry.get("last_check", 0) >= parse_interval(pkg.get("check_updates_every"))
+    if due:
+        tags = remote_tags(pkg["source"])
+        if tags is None:
+            say("could not reach %s to check for updates" % pkg["source"])
+            return None
+        releases = [t for t in tags if is_release_tag(t)]
+        latest = max(releases, key=version_key) if releases else pkg["ref"]
+        entry = {"last_check": int(time.time()), "latest": latest}
+        state[name] = entry
+    latest = entry.get("latest")
+    if latest and is_release_tag(latest) and version_key(latest) > version_key(pkg["ref"]):
+        return latest
+    return None
+
+
+def cmd_ensure(name):
+    deps = load_deps()
+    pkg = package(deps, name)
+    path = install(name, pkg)
+    state = load_state()
+    newer = check_one(name, pkg, state, force=False)
+    save_state(state)
+    if newer:
+        say("%s %s is available (pinned %s). Run: eureka-deps update %s %s" % (name, newer, pkg["ref"], name, newer))
+    print(path)
+
+
+def cmd_check(name, force, quiet):
+    deps = load_deps()
+    names = [name] if name else sorted(deps.get("packages", {}))
+    state = load_state()
+    for n in names:
+        pkg = package(deps, n)
+        newer = check_one(n, pkg, state, force)
+        if newer:
+            say("%s %s is available (pinned %s). Run: eureka-deps update %s %s" % (n, newer, pkg["ref"], n, newer))
+        elif not quiet:
+            say("%s %s is the newest release" % (n, pkg["ref"]))
+    save_state(state)
+
+
+def cmd_update(name, tag):
+    deps = load_deps()
+    pkg = package(deps, name)
+    tags = remote_tags(pkg["source"])
+    if tags is None:
+        die(5, "could not reach %s" % pkg["source"])
+    if tag not in tags:
+        die(4, "tag %s not found in %s" % (tag, pkg["source"]))
+    sha = tags[tag]
+    # An annotated tag lists the tag object; the clone verifies the commit it points at.
+    peeled = git("ls-remote", pkg["source"], "refs/tags/%s^{}" % tag).stdout.split()
+    commit = peeled[0] if peeled else sha
+    new = dict(pkg, ref=tag, commit=commit)
+    install(name, new)
+    deps["packages"][name] = new
+    with open(DEPS_FILE, "w") as fh:
+        json.dump(deps, fh, indent=2)
+        fh.write("\n")
+    state = load_state()
+    state[name] = {"last_check": int(time.time()), "latest": tag}
+    save_state(state)
+    say("pinned %s to %s (%s) in %s. Commit deps.json so other devices follow." % (name, tag, commit[:12], os.path.relpath(DEPS_FILE)))
+
+
+def tool_status(name, spec):
+    exe = shutil.which(name)
+    if not exe:
+        return "missing", spec.get("hint", "")
+    if spec.get("min") and spec.get("version_cmd"):
+        out = subprocess.run(spec["version_cmd"], shell=True, capture_output=True, text=True).stdout
+        have = version_key(out)[:1]
+        if have and have < version_key(spec["min"])[:1]:
+            return "too old (%s, need %s+)" % (out.strip(), spec["min"]), spec.get("hint", "")
+        return "ok %s" % out.strip(), ""
+    return "ok", ""
+
+
+def cmd_doctor():
+    deps = load_deps()
+    state = load_state()
+    rc = 0
+    print("%-12s %-10s %s" % ("package", "pinned", "status"))
+    for name, pkg in sorted(deps.get("packages", {}).items()):
+        path = install_dir(name, pkg["ref"])
+        status = "installed" if installed_commit(path) == pkg["commit"] else "not installed (installs on first use)"
+        latest = state.get(name, {}).get("latest")
+        if latest and is_release_tag(latest) and version_key(latest) > version_key(pkg["ref"]):
+            status += ", %s available" % latest
+        print("%-12s %-10s %s" % (name, pkg["ref"], status))
+    print()
+    print("%-12s %s" % ("tool", "status"))
+    for name, spec in sorted(deps.get("tools", {}).items()):
+        status, hint = tool_status(name, spec)
+        if not status.startswith("ok"):
+            rc = 3
+        print("%-12s %s%s" % (name, status, ("  -> " + hint) if hint else ""))
+    return rc
+
+
+def cmd_path(name):
+    deps = load_deps()
+    pkg = package(deps, name)
+    path = install_dir(name, pkg["ref"])
+    if installed_commit(path) != pkg["commit"]:
+        die(3, "%s %s is not installed. Run: eureka-deps ensure %s" % (name, pkg["ref"], name))
+    print(path)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    flags = {a for a in rest if a.startswith("--")}
+    args = [a for a in rest if not a.startswith("--")]
+    if cmd == "ensure" and len(args) == 1:
+        cmd_ensure(args[0])
+    elif cmd == "check" and len(args) <= 1:
+        cmd_check(args[0] if args else None, "--force" in flags, "--quiet" in flags)
+    elif cmd == "update" and len(args) == 2:
+        cmd_update(args[0], args[1])
+    elif cmd == "doctor" and not args:
+        return cmd_doctor()
+    elif cmd == "path" and len(args) == 1:
+        cmd_path(args[0])
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

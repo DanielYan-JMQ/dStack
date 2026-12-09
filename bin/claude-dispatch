@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+#
+# claude-dispatch — run a `claude -p` child agent on the COMPANY account first,
+# and fall back to the personal account when the company account is rate limited.
+#
+# WHY THIS EXISTS. Claude Code has no command that reports how much of a 5-hour
+# limit is spent, so a "use company while under 80%" rule cannot be written. This
+# script gets the same outcome by reacting instead of predicting: it spends the
+# company account until that account says no, records when the limit resets, and
+# sends everything to the personal account until then.
+#
+# SCOPE. This only covers agents dispatched as CHILD PROCESSES. An in-process
+# subagent (the Agent tool) runs inside its parent session and uses that
+# session's credentials; no script can move it to another account.
+#
+# USAGE. Takes the same arguments as `claude -p`, prompt on stdin:
+#   echo "review this" | claude-dispatch --model claude-opus-5 --effort high
+#   claude-dispatch --model claude-sonnet-5 < prompt.txt
+#
+# Options this script reads itself (everything else is passed through):
+#   --dispatch-status     print which account would be used, then exit
+#   --dispatch-reset      clear the limited mark on both accounts, then exit
+#   --dispatch-prefer X   'company' (default) or 'personal'
+#
+# It prints the account it used to STDERR, never STDOUT, so the caller's output
+# stays exactly what the model produced.
+
+set -uo pipefail
+
+STATE="$HOME/.claude/dispatch-state.json"
+COMPANY_DIR=""                              # unset CLAUDE_CONFIG_DIR = default/work profile
+PERSONAL_DIR="$HOME/.claude-personal"
+DEFAULT_COOLDOWN_MIN=60
+PREFER="company"
+
+note() { printf '[claude-dispatch] %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------- state ------
+# One JSON file, shared by both profiles because the path is absolute:
+#   { "company": {"limited_until": <epoch>, "reason": "..."}, "personal": {...} }
+state_get() {   # state_get <account> -> epoch seconds, 0 when not limited
+  python3 - "$STATE" "$1" <<'PY'
+import json, os, sys
+path, acct = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as fh:
+        print(int(json.load(fh).get(acct, {}).get("limited_until", 0)))
+except Exception:
+    print(0)
+PY
+}
+
+state_set() {   # state_set <account> <epoch> <reason>
+  python3 - "$STATE" "$1" "$2" "$3" <<'PY'
+import json, os, sys
+path, acct, until, reason = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+try:
+    with open(path) as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+if until:
+    data[acct] = {"limited_until": until, "reason": reason[:300]}
+else:
+    data.pop(acct, None)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = "%s.%d.tmp" % (path, os.getpid())  # one temp file per process: parallel calls must not share it
+with open(tmp, "w") as fh:
+    json.dump(data, fh, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+limited_now() { # limited_now <account> -> 0 when currently limited
+  local until; until="$(state_get "$1")"
+  [ "$until" -gt "$(date +%s)" ]
+}
+
+# ------------------------------------------------------------- detection -----
+# True when the model's output or error is an account-level refusal rather than
+# a normal answer. Matched case-insensitively and kept deliberately broad: a
+# false positive costs one extra call on the other account, a false negative
+# costs a silent failure.
+is_limit_message() {
+  printf '%s' "$1" | grep -qiE \
+    'usage limit|rate limit|hit your [^|]*limit|limit reached|limit will reset|quota (exceeded|reached)|too many requests|429|out of (credits|usage)|upgrade to continue|not logged in|invalid api key|authentication_error'
+}
+
+# Best effort: pull a reset time out of the message. Falls back to a fixed
+# cooldown, which self-corrects — a too-early retry just re-marks the account.
+parse_reset_epoch() {
+  python3 - "$1" "$DEFAULT_COOLDOWN_MIN" <<'PY'
+import re, sys, time
+from datetime import datetime, timedelta
+msg, fallback_min = sys.argv[1], int(sys.argv[2])
+now = time.time()
+
+# "resets at 3:09pm", "resets 15:09", "try again at 3:09 PM"
+m = re.search(r'(?:reset[s]?|try again)[^0-9]{0,20}(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?', msg, re.I)
+if m:
+    hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or '').lower()
+    if ampm.startswith('p') and hour != 12:
+        hour += 12
+    if ampm.startswith('a') and hour == 12:
+        hour = 0
+    if 0 <= hour <= 23:
+        target = datetime.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target.timestamp() <= now:            # already past today -> tomorrow
+            target += timedelta(days=1)
+        delta = target.timestamp() - now
+        if delta <= 6 * 3600:                    # a 5-hour window, plus slack
+            print(int(target.timestamp())); raise SystemExit
+
+# "resets in 42 minutes" / "in 2 hours"
+m = re.search(r'in\s+(\d+)\s*(minute|hour)', msg, re.I)
+if m:
+    n = int(m.group(1))
+    print(int(now + n * (3600 if m.group(2).lower().startswith('hour') else 60))); raise SystemExit
+
+print(int(now + fallback_min * 60))
+PY
+}
+
+# ------------------------------------------------------------ own flags ------
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dispatch-status)
+      for a in company personal; do
+        u="$(state_get "$a")"
+        if [ "$u" -gt "$(date +%s)" ]; then
+          echo "$a: LIMITED until $(date -r "$u" '+%Y-%m-%d %H:%M')"
+        else
+          echo "$a: available"
+        fi
+      done
+      exit 0 ;;
+    --dispatch-reset)
+      state_set company 0 ""; state_set personal 0 ""
+      echo "cleared"; exit 0 ;;
+    --dispatch-prefer) PREFER="$2"; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+# ------------------------------------------------------------- dispatch ------
+if [ "$PREFER" = "personal" ]; then
+  ORDER=(personal company)
+else
+  ORDER=(company personal)
+fi
+
+# stdin is the prompt and must survive being read twice, so buffer it once.
+PROMPT_FILE="$(mktemp -t claude-dispatch)"
+trap 'rm -f "$PROMPT_FILE" "$OUT_FILE" 2>/dev/null' EXIT
+cat > "$PROMPT_FILE"
+OUT_FILE="$(mktemp -t claude-dispatch-out)"
+
+# Live progress (modules/progress): the child joins the caller's run, so its hooks send heartbeats
+# there. With EUREKA_TASK set, the child's task also gets start and end events. Never fails.
+# EUREKA_TASK_TITLE and EUREKA_TASK_EXPECT (seconds) fill that task's title and expected time.
+PROGRESS="$(dirname "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null)")/progress"
+progress_note() { [ -n "${EUREKA_RUN_ID:-}" ] && [ -n "${EUREKA_TASK:-}" ] && "$PROGRESS" "$@" >/dev/null 2>&1; return 0; }
+if [ -z "${EUREKA_RUN_ID:-}" ] && [ -x "$PROGRESS" ]; then
+  EUREKA_RUN_ID="$("$PROGRESS" current 2>/dev/null)"
+  [ -n "$EUREKA_RUN_ID" ] && export EUREKA_RUN_ID || unset EUREKA_RUN_ID
+fi
+
+# The child task's row: title and expected seconds from the caller, the model from our own args.
+MODEL=""; prev=""
+for a in ${ARGS[@]+"${ARGS[@]}"}; do [ "$prev" = "--model" ] && MODEL="$a"; prev="$a"; done
+
+LAST_RC=1
+for account in "${ORDER[@]}"; do
+  if limited_now "$account"; then
+    note "$account is marked limited until $(date -r "$(state_get "$account")" '+%H:%M') — skipping"
+    continue
+  fi
+
+  note "dispatching on the $account account"
+  pstart=(start "${EUREKA_TASK:-}")
+  [ -n "${EUREKA_TASK_TITLE:-}" ] && pstart+=("$EUREKA_TASK_TITLE")
+  pstart+=(--kind agent --account "$account")
+  [ -n "${EUREKA_TASK_EXPECT:-}" ] && pstart+=(--expect "$EUREKA_TASK_EXPECT")
+  [ -n "$MODEL" ] && pstart+=(--model "$MODEL")
+  progress_note "${pstart[@]}"
+  if [ "$account" = "company" ]; then
+    env -u CLAUDE_CONFIG_DIR claude -p "${ARGS[@]}" < "$PROMPT_FILE" > "$OUT_FILE" 2>&1
+  else
+    CLAUDE_CONFIG_DIR="$PERSONAL_DIR" claude -p "${ARGS[@]}" < "$PROMPT_FILE" > "$OUT_FILE" 2>&1
+  fi
+  LAST_RC=$?
+  BODY="$(cat "$OUT_FILE")"
+
+  # A limit refusal can arrive as a non-zero exit OR as a zero-exit message, so
+  # both are checked. Empty output is also treated as a failure: run-model.sh
+  # learned the same lesson from Antigravity returning 0 bytes with exit 0.
+  if { [ "$LAST_RC" -ne 0 ] || [ -z "${BODY// /}" ]; } && is_limit_message "$BODY"; then
+    UNTIL="$(parse_reset_epoch "$BODY")"
+    state_set "$account" "$UNTIL" "$BODY"
+    note "$account refused (limit or auth). Marked until $(date -r "$UNTIL" '+%H:%M'). Trying the next account."
+    continue
+  fi
+  if [ "$LAST_RC" -eq 0 ] && is_limit_message "$BODY" && [ "${#BODY}" -lt 400 ]; then
+    # A short zero-exit body that reads as a refusal is a refusal, not an answer.
+    UNTIL="$(parse_reset_epoch "$BODY")"
+    state_set "$account" "$UNTIL" "$BODY"
+    note "$account answered with a limit notice. Marked until $(date -r "$UNTIL" '+%H:%M'). Trying the next account."
+    continue
+  fi
+
+  # A real answer. Clear any stale mark on this account and hand the output on.
+  state_set "$account" 0 ""
+  cat "$OUT_FILE"
+  note "used the $account account (exit $LAST_RC)"
+  if [ "$LAST_RC" -eq 0 ]; then progress_note end "${EUREKA_TASK:-}"; else progress_note end "${EUREKA_TASK:-}" --status failed --summary "exit $LAST_RC"; fi
+  exit "$LAST_RC"
+done
+
+note "every account refused or is marked limited. Last output follows."
+cat "$OUT_FILE" >&2
+progress_note end "${EUREKA_TASK:-}" --status failed --summary "every account refused or limited"
+exit "$LAST_RC"

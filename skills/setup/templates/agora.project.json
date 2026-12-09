@@ -1,0 +1,12 @@
+{
+  "agent_a_cmd": "",
+  "agent_b_cmd": "",
+  "agent_c_cmd": "",
+  "project_dir": "",
+  "repos": [],
+  "project_rules_dir": "docs/agora/context",
+  "git_base_ref": "",
+  "max_rounds": null,
+  "_comment": "PROJECT-WIDE AGORA DEFAULTS. This is the middle level of the config cascade: a feature's docs/agora/<feature>/agora.json overrides this, and this overrides the plugin's built-in defaults. Any key left empty (\"\", [], null, or absent) falls through to the built-in default — see `resolve-config --defaults`. Set here whatever is true for the WHOLE project (typically the reviewer models and the repos/base ref); leave the rest empty. 'feature' and 'stage' are per-feature only and are ignored if written here. Inspect the effective config for a feature with: resolve-config --feature-dir docs/agora/<feature> --explain",
+  "_examples": "Common project-wide settings: {\"agent_b_cmd\": \"codex\", \"agent_c_cmd\": \"antigravity\", \"max_rounds\": 5, \"repos\": [{\"label\": \"backend\", \"path\": \".\", \"base_ref\": \"main\"}, {\"label\": \"frontend\", \"path\": \"../web\", \"base_ref\": \"main\"}]}"
+}

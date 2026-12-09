@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""
+workspace-stage — add the files of the feature's suite to its folder, after route-set chose it.
+
+It reads `suite` from agora.json (never `pending`) and then:
+
+  - merges the suite's template agora.json (skills/<sdd|prd>-init/templates/agora.json): a key the
+    folder does not have yet is added; a key it has is never changed (feature, suite, stage, route,
+    the intake keys and every value a person set stay as they are);
+  - copies the suite's template files that are missing (README.md, inputs/<stage>.md notes files,
+    and for prd outputs/questions.md only when no ledger exists), with {{FEATURE}} filled in;
+  - writes the first input file today's stage skills read, from the staged sources, verbatim:
+    sdd → inputs/requirements.md, prd → inputs/prd_raw.md, fix → inputs/report.md. Each source goes
+    under a `## Source <n>` heading. When the file exists, a source it does not hold yet (a new
+    `## Source <n>`) is appended; nothing in it is changed.
+
+For a fix feature there is no template: only inputs/report.md is written; /eureka:fix writes
+outputs/fix.md itself.
+
+Usage:
+  workspace-stage --feature-dir D
+
+Exit: 0 done · 2 usage, no agora.json, or suite still pending.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FIRST_INPUT = {"sdd": "requirements.md", "prd": "prd_raw.md", "fix": "report.md"}
+
+
+def write_json(p, data):
+    fd, tmp = tempfile.mkstemp(prefix=".agora.", suffix=".tmp", dir=os.path.dirname(p))
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, p)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Add the suite's files to a feature folder.")
+    ap.add_argument("--feature-dir", required=True)
+    a = ap.parse_args()
+    d = a.feature_dir
+    p = os.path.join(d, "agora.json")
+    try:
+        data = json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        sys.stderr.write("workspace-stage: cannot read %s: %s\n" % (p, e)); return 2
+    suite = data.get("suite")
+    if suite not in FIRST_INPUT:
+        sys.stderr.write("workspace-stage: suite is %r; run route-set first\n" % suite); return 2
+    feature = data.get("feature") or os.path.basename(os.path.normpath(d))
+    added = []
+    tdir = os.path.join(ROOT, "skills", "%s-init" % suite, "templates")
+    if os.path.isdir(tdir):
+        tj = os.path.join(tdir, "agora.json")
+        if os.path.isfile(tj):
+            tmpl = json.loads(open(tj, encoding="utf-8").read().replace("{{FEATURE}}", feature))
+            for k, v in tmpl.items():
+                if k not in data:
+                    data[k] = v
+            write_json(p, data)
+        for base, _, files in os.walk(tdir):
+            for f in files:
+                rel = os.path.relpath(os.path.join(base, f), tdir)
+                if rel == "agora.json" or rel == os.path.join("inputs", FIRST_INPUT[suite]):
+                    continue
+                dest = os.path.join(d, "outputs", "questions.md") if rel == "questions.md" else os.path.join(d, rel)
+                if os.path.exists(dest):
+                    continue
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(os.path.join(base, f), encoding="utf-8") as fh:
+                    text = fh.read().replace("{{FEATURE}}", feature)
+                with open(dest, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                added.append(os.path.relpath(dest, d))
+    first = os.path.join(d, "inputs", FIRST_INPUT[suite])
+    srcs = sorted((f for f in os.listdir(os.path.join(d, "inputs")) if re.match(r"^source-\d+\.md$", f)),
+                  key=lambda f: int(re.findall(r"\d+", f)[0]))
+    old = open(first, encoding="utf-8").read() if os.path.exists(first) else None
+    parts = [] if old is not None else [
+        "# Sources of %s\n\nCopied verbatim from inputs/source-N.md by workspace-stage. The brief is "
+        "outputs/requirement.md.\n" % feature]
+    for f in srcs:
+        n = re.findall(r"\d+", f)[0]
+        if old is not None and re.search(r"^## Source %s$" % n, old, re.M):
+            continue
+        parts.append("## Source %s\n\n%s" % (n, open(os.path.join(d, "inputs", f), encoding="utf-8").read().rstrip("\n")))
+    if parts:
+        with open(first, "a" if old is not None else "w", encoding="utf-8") as fh:
+            fh.write(("\n" if old is not None else "") + "\n\n".join(parts) + "\n")
+        added.append(os.path.relpath(first, d) + ("" if old is None else " (new sources appended)"))
+    print("STAGED: suite %s · added %s" % (suite, ", ".join(added) or "nothing"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

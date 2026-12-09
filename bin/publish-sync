@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""
+publish-sync — the deterministic half of /eureka:prd-publish (Jira stories, Confluence pages).
+
+Publishing is outward-facing, so the skill must show a preview and get a yes before any Atlassian
+call, and a re-run must UPDATE what it created, never duplicate it. This tool does the parts that
+must not depend on a model's memory:
+
+  plan    render every item of a target to outputs/artifacts/publish/<target>/<id>.md, hash it,
+          and compare with outputs/publish.json → create / update / unchanged per item.
+          Also resolves where it goes (via resolve-config) and GATES on missing config.
+  record  after a successful MCP call, store the key (Jira issue key or Confluence page id), url
+          and hash in outputs/publish.json, and keep a copy of the published body in
+          outputs/artifacts/publish/<target>/published/<id>.md — the next `plan` shows an
+          `update` item's changes as <id>.diff (field `diff_path`). For stories it also writes the key back into the
+          story file's `**Jira:**` line.
+
+Targets:
+  prd      one Confluence page from outputs/prd_final.md   (needs confluence.space_key)
+  edd      one Confluence page from outputs/edd.md          (needs confluence.space_key)
+  stories  one Jira Story per outputs/stories/S-N.md        (needs jira.project_key, jira.epic_key)
+
+A story body is the story file minus the local-only lines (`**Jira:**`), plus a footer that links
+the published PRD page when there is one. Because the `**Jira:**` line is excluded, writing the key
+back does not change the hash.
+
+Usage:
+  publish-sync --feature-dir docs/agora/<feature> plan --target stories [--json]
+  publish-sync --feature-dir F record --target stories --id S-2 --key PROJ-122 --url https://…
+  publish-sync --feature-dir F record --target prd --id prd --key 99001 --url https://…
+
+Exit: 0 ok · 2 usage / missing or malformed files · 3 (plan) required config missing.
+"""
+import argparse
+import datetime
+import difflib
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+STORY_FILE_RE = re.compile(r"^S-(\d+)\.md$")
+TITLE_RE = re.compile(r"^#\s+(?:S-\d+:\s*)?(.+)$")
+LOCAL_ONLY_RE = re.compile(r"^\*\*Jira:\*\*")
+REQUIRED = {"prd": [("confluence", "space_key")], "edd": [("confluence", "space_key")],
+            "stories": [("jira", "project_key"), ("jira", "epic_key")]}
+
+
+def die(msg, code=2):
+    sys.stderr.write("publish-sync: %s\n" % msg)
+    sys.exit(code)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        die("cannot read %s" % path)
+
+
+def load_publish(fd):
+    path = os.path.join(fd, "outputs", "publish.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path) as fh:
+            d = json.load(fh)
+    except ValueError as exc:
+        die("outputs/publish.json is not valid JSON (%s) — fix it by hand; it holds the keys that "
+            "prevent duplicate issues" % exc)
+    if not isinstance(d, dict):
+        die("outputs/publish.json must be a JSON object")
+    return d
+
+
+def save_publish(fd, d):
+    path = os.path.join(fd, "outputs", "publish.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(d, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def resolved_config(fd):
+    rc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resolve-config")
+    p = subprocess.run([sys.executable, rc, "--feature-dir", fd], capture_output=True, text=True)
+    if p.returncode != 0:
+        die("resolve-config failed: %s" % p.stderr.strip())
+    return json.loads(p.stdout)
+
+
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def first_heading(text, fallback):
+    for line in text.splitlines():
+        m = TITLE_RE.match(line.strip())
+        if m:
+            return m.group(1).strip()
+    return fallback
+
+
+def items_for(fd, target, pub):
+    feature = os.path.basename(os.path.normpath(fd))
+    if target in ("prd", "edd"):
+        src = os.path.join(fd, "outputs", "prd_final.md" if target == "prd" else "edd.md")
+        if not os.path.isfile(src):
+            die("%s is missing — run the %s stage first" % (os.path.relpath(src, fd),
+                                                          "refine" if target == "prd" else "edd"))
+        body = read(src).rstrip("\n") + "\n"
+        body += "\n---\n_Source: `docs/agora/%s/outputs/%s` — edit locally and re-publish; changes " \
+                "made here are overwritten._\n" % (feature, os.path.basename(src))
+        return [{"id": target, "title": first_heading(body, "%s — %s" % (feature, target.upper())),
+                 "body": body, "source": os.path.relpath(src, fd)}]
+    sdir = os.path.join(fd, "outputs", "stories")
+    if not os.path.isdir(sdir):
+        die("outputs/stories/ is missing — run the stories stage first")
+    prd_url = (pub.get("prd") or {}).get("url")
+    out = []
+    files = sorted((f for f in os.listdir(sdir) if STORY_FILE_RE.match(f)),
+                   key=lambda f: int(STORY_FILE_RE.match(f).group(1)))
+    for fn in files:
+        sid = fn[:-3]
+        lines = read(os.path.join(sdir, fn)).splitlines()
+        title = first_heading("\n".join(lines), sid)
+        if "(withdrawn)" in title.lower():
+            if (pub.get("stories") or {}).get(sid):
+                sys.stderr.write("publish-sync: %s is withdrawn but already in Jira as %s — close or delete it "
+                                 "there by hand\n" % (sid, pub["stories"][sid].get("key")))
+            continue  # never create (or update) a withdrawn story
+        kept = [l for l in lines if not LOCAL_ONLY_RE.match(l.strip())]
+        # the H1 becomes the Jira summary, so drop it from the description
+        if kept and kept[0].startswith("# "):
+            kept = kept[1:]
+        body = "\n".join(kept).strip("\n") + "\n"
+        body = re.sub(r"^\*\*Covers:\*\*\s*(.*)$", r"Covers: \1", body, flags=re.M)
+        footer = "\n---\nLocal id: %s · feature `%s`" % (sid, feature)
+        if prd_url:
+            footer += " · PRD: %s" % prd_url
+        body += footer + "\n"
+        out.append({"id": sid, "title": title, "body": body, "source": "outputs/stories/" + fn})
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Publish preview and record for prd-publish.")
+    ap.add_argument("--feature-dir", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pp = sub.add_parser("plan")
+    pp.add_argument("--target", required=True, choices=["prd", "edd", "stories"])
+    pp.add_argument("--json", action="store_true")
+    pr = sub.add_parser("record")
+    pr.add_argument("--target", required=True, choices=["prd", "edd", "stories"])
+    pr.add_argument("--id", required=True)
+    pr.add_argument("--key", required=True)
+    pr.add_argument("--url", default="")
+    a = ap.parse_args()
+
+    fd = os.path.abspath(a.feature_dir)
+    if not os.path.isdir(fd):
+        die("no such feature dir: %s" % fd)
+    pub = load_publish(fd)
+    items = items_for(fd, a.target, pub)
+
+    if a.cmd == "plan":
+        cfg = resolved_config(fd)
+        info = {}
+        for block in ("jira", "confluence"):
+            info.update(cfg.get(block) or {})
+        missing = ["%s.%s" % (b, k) for b, k in REQUIRED[a.target] if not (cfg.get(b) or {}).get(k)]
+        outdir = os.path.join(fd, "outputs", "artifacts", "publish", a.target)
+        os.makedirs(outdir, exist_ok=True)
+        existing = pub.get(a.target) if a.target != "stories" else pub.get("stories", {})
+        summary = {"create": 0, "update": 0, "unchanged": 0}
+        rows = []
+        for it in items:
+            h = sha(it["body"])
+            path = os.path.join(outdir, it["id"] + ".md")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(it["body"])
+            rec = existing if a.target != "stories" else (existing or {}).get(it["id"])
+            if not rec or not rec.get("key"):
+                action, key = "create", ""
+            elif rec.get("hash") == h:
+                action, key = "unchanged", rec["key"]
+            else:
+                action, key = "update", rec["key"]
+            summary[action] += 1
+            row = {"id": it["id"], "action": action, "title": it["title"], "hash": h,
+                   "key": key, "body_path": os.path.relpath(path, fd), "source": it["source"]}
+            prev = os.path.join(outdir, "published", it["id"] + ".md")
+            if action == "update" and os.path.isfile(prev):
+                diff = "".join(difflib.unified_diff(
+                    open(prev, encoding="utf-8").read().splitlines(True), it["body"].splitlines(True),
+                    fromfile="published/%s.md" % it["id"], tofile="%s.md" % it["id"]))
+                dpath = os.path.join(outdir, it["id"] + ".diff")
+                with open(dpath, "w", encoding="utf-8") as fh:
+                    fh.write(diff)
+                row["diff_path"] = os.path.relpath(dpath, fd)
+            rows.append(row)
+        payload = {"target": a.target, "items": rows, "summary": summary, "target_info": info,
+                   "missing_config": missing}
+        if a.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            where = ("Jira %s, parent %s" % (info.get("project_key", "?"), info.get("epic_key", "?"))
+                     if a.target == "stories" else
+                     "Confluence space %s, parent page %s" % (info.get("space_key", "?"), info.get("parent_page_id", "(space root)")))
+            print("publish plan — %s → %s" % (a.target, where))
+            for r in rows:
+                print("  %-9s %-6s %s%s" % (r["action"], r["id"], r["title"], (" [%s]" % r["key"]) if r["key"] else ""))
+            print("  create %d · update %d · unchanged %d" % (summary["create"], summary["update"], summary["unchanged"]))
+        if missing:
+            sys.stderr.write("publish-sync: missing config for %s: %s — set it in agora.json (feature) "
+                             "or agora.project.json (project)\n" % (a.target, ", ".join(missing)))
+            return 3
+        return 0
+
+    # record
+    match = [it for it in items if it["id"] == a.id]
+    if not match:
+        die("no %s item with id %s" % (a.target, a.id))
+    # Hash and keep what was SENT: the body `plan` rendered (the skill publishes that file). Re-rendering
+    # now would record an edit made between plan and record as published, and hide it from the next plan.
+    sent_path = os.path.join(fd, "outputs", "artifacts", "publish", a.target, a.id + ".md")
+    sent = read(sent_path) if os.path.isfile(sent_path) else match[0]["body"]
+    match[0]["body"] = sent
+    h = sha(sent)
+    # keep what was published, so the next preview can show a diff of an update
+    pubdir = os.path.join(fd, "outputs", "artifacts", "publish", a.target, "published")
+    os.makedirs(pubdir, exist_ok=True)
+    with open(os.path.join(pubdir, a.id + ".md"), "w", encoding="utf-8") as fh:
+        fh.write(match[0]["body"])
+    entry = {"key": a.key, "url": a.url, "hash": h,
+             "published": datetime.datetime.now().replace(microsecond=0).isoformat()}
+    if a.target == "stories":
+        pub.setdefault("stories", {})[a.id] = entry
+        path = os.path.join(fd, "outputs", "stories", a.id + ".md")
+        text = read(path)
+        if re.search(r"^\*\*Jira:\*\*.*$", text, flags=re.M):
+            text = re.sub(r"^\*\*Jira:\*\*.*$", "**Jira:** %s" % a.key, text, count=1, flags=re.M)
+        else:
+            text = re.sub(r"^(\*\*Covers:\*\*.*)$", r"\1\n**Jira:** %s" % a.key, text, count=1, flags=re.M)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        pub[a.target] = entry
+    save_publish(fd, pub)
+    print("recorded %s %s → %s" % (a.target, a.id, a.key))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

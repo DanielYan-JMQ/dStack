@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""
+plan-diff — build the review diff for ONE implementation plan.
+
+Two problems this solves, both seen in a real run:
+
+1. **Cumulative diffs cause false positives.** With `no_commit`, every landed plan's changes pile up
+   in the working tree, so `git diff <base_ref>` while reviewing plan 3 also shows plans 1, 2 and 4.
+   A reviewer duly flagged plan 4's code as scope creep in the plan-3 review — code it had itself
+   approved minutes earlier. `--mark` records a marker for the worktree state *before* a plan starts;
+   `--since <marker>` then yields only that plan's own changes.
+
+2. **New files are invisible to `git diff`.** The implementer never runs `git add`, so files it
+   creates stay untracked and never appear in a plain diff. Controllers, views and whole test files
+   can go unreviewed. Untracked files (honouring .gitignore) are always rendered as new-file diffs.
+
+Usage:
+  # before starting plan N — save the marker (JSON: worktree sha + pre-existing untracked files)
+  plan-diff --repo . --mark > history/implement/plan-N/marker.json
+
+  # reviewing plan N — only that plan's changes
+  plan-diff --repo . --since history/implement/plan-N/marker.json --label backend
+
+  # cumulative, e.g. for verify
+  plan-diff --repo . --base origin/UAT --label backend
+
+  # just the changed paths (one per line) — what a prd step commit stages; NUL-separated for xargs
+  plan-diff --repo . --since history/implement/ST-3/marker_backend.json --name-only --null \
+    | xargs -0 git -C . add -A --
+
+Exit: 0 ok · 2 usage/not a git repo.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+def git(repo, *args, check=True):
+    p = subprocess.run(["git", "-C", repo] + list(args),
+                       capture_output=True, text=True, errors="replace")
+    if check and p.returncode != 0 and not p.stdout:
+        sys.stderr.write("plan-diff: git %s failed: %s\n" % (" ".join(args), p.stderr.strip()))
+        sys.exit(2)
+    return p.stdout
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--label", default="")
+    ap.add_argument("--base", help="base ref for a cumulative diff")
+    ap.add_argument("--since", help="marker from a previous --mark (this plan's changes only)")
+    ap.add_argument("--mark", action="store_true", help="print a marker for the current worktree state")
+    ap.add_argument("--no-untracked", action="store_true", help="omit untracked files (not recommended)")
+    ap.add_argument("--name-only", action="store_true",
+                    help="print only the changed paths, one per line (tracked changes + new untracked files)")
+    ap.add_argument("--merge-base", action="store_true",
+                    help="with --base: diff against `git merge-base <base> HEAD` (three-dot), so commits the "
+                         "base branch gained after the feature branch was cut do not show as reversed changes")
+    ap.add_argument("--null", action="store_true",
+                    help="with --name-only: separate paths with NUL, for `xargs -0 git -C <repo> add -A --`")
+    args = ap.parse_args()
+
+    repo = os.path.abspath(args.repo)
+    if not os.path.isdir(os.path.join(repo, ".git")) and not git(repo, "rev-parse", "--git-dir", check=False).strip():
+        sys.stderr.write("plan-diff: not a git repository: %s\n" % repo)
+        return 2
+
+    def untracked_now():
+        # -z: raw paths. Without it git quotes non-ASCII names ("caf\\303\\251.php"), and a quoted
+        # name matches no file on disk — the new file would silently vanish from the diff and the commit.
+        listing = git(repo, "ls-files", "--others", "--exclude-standard", "-z", check=False)
+        return [l for l in listing.split("\0") if l.strip()]
+
+    # --mark: snapshot the worktree WITHOUT touching it. `git stash create` writes a dangling commit
+    # for the current state and leaves the tree and the stash stack alone. A clean tree produces no
+    # commit, so fall back to HEAD.
+    #
+    # The marker also records the untracked files that ALREADY exist: a stash commit does not capture
+    # untracked files, so without this list, files created by an earlier plan would resurface in every
+    # later plan's diff — the exact false positive --since exists to prevent.
+    if args.mark:
+        sha = git(repo, "stash", "create", check=False).strip()
+        if not sha:
+            # Clean tree -> no stash commit. Use HEAD, or the empty-tree object in a repo with no
+            # commits at all (`git rev-parse HEAD` prints the literal "HEAD" there, which would be
+            # recorded as a marker and then silently diff against nothing).
+            sha = git(repo, "rev-parse", "--verify", "HEAD", check=False).strip()
+            if not sha or sha == "HEAD":
+                sha = git(repo, "hash-object", "-t", "tree", os.devnull, check=False).strip()
+        if not sha:
+            sys.stderr.write("plan-diff: could not determine a marker for %s\n" % repo)
+            return 2
+        # Also store each pre-existing untracked file as a git blob (written to the object database
+        # only — worktree and index are untouched). A later step that EDITS such a file (created by an
+        # earlier step and, with commit_mode off, never committed) is then visible as a real change.
+        blobs = {}
+        try:
+            out_ino = os.fstat(sys.stdout.fileno())[1:3]      # the marker file itself, if stdout is a file
+        except OSError:
+            out_ino = None
+        for rel in untracked_now():
+            full = os.path.join(repo, rel)
+            if out_ino and os.path.isfile(full) and os.stat(full)[1:3] == out_ino:
+                continue
+            if os.path.isfile(full):
+                b = git(repo, "hash-object", "-w", "--", rel, check=False).strip()
+                if b:
+                    blobs[rel] = b
+        print(json.dumps({"sha": sha, "untracked": sorted(untracked_now()), "untracked_blobs": blobs}, indent=2))
+        return 0
+
+    # --since accepts either a marker file written by --mark, or a bare sha (in which case every
+    # untracked file is treated as new, since we have no record of what predated the plan).
+    pre_untracked = set()
+    pre_blobs = {}
+    since_ref = args.since
+    if args.since and os.path.isfile(args.since):
+        try:
+            with open(args.since) as fh:
+                marker = json.load(fh)
+            since_ref = marker["sha"]
+            pre_untracked = set(marker.get("untracked", []))
+            pre_blobs = marker.get("untracked_blobs", {}) or {}
+        except (ValueError, KeyError) as exc:
+            sys.stderr.write("plan-diff: bad marker file %s (%s)\n" % (args.since, exc))
+            return 2
+
+    ref = since_ref or args.base
+    if args.base and args.merge_base and not since_ref:
+        mb = git(repo, "merge-base", args.base, "HEAD", check=False).strip()
+        if not mb:
+            sys.stderr.write("plan-diff: no merge base between %s and HEAD in %s\n" % (args.base, repo))
+            return 2
+        ref = mb
+
+    def changed_preexisting():
+        """Pre-existing untracked files whose content changed since the marker."""
+        out = []
+        marker_path = os.path.abspath(args.since) if args.since else None
+        for rel, blob in sorted(pre_blobs.items()):
+            full = os.path.join(repo, rel)
+            if marker_path and os.path.abspath(full) == marker_path:
+                continue
+            if not os.path.isfile(full):
+                out.append((rel, blob, None))          # deleted since the marker
+                continue
+            now = git(repo, "hash-object", "--", rel, check=False).strip()
+            if now and now != blob:
+                out.append((rel, blob, now))
+        return out
+    if not ref:
+        sys.stderr.write("plan-diff: need --since <marker>, --base <ref>, or --mark\n")
+        return 2
+
+    # An unresolvable ref must fail loudly. `git diff <bad-ref>` returns nothing on stdout, which the
+    # caller would otherwise render as "no changes" — a review of an empty diff that looks successful.
+    if not git(repo, "rev-parse", "--verify", "--quiet", ref + "^{object}", check=False).strip():
+        sys.stderr.write("plan-diff: ref %r does not resolve in %s — refusing to emit an empty diff\n"
+                         % (ref, repo))
+        return 2
+
+    if args.name_only:
+        # -z for raw paths; --no-renames so a `git mv` lists BOTH the old path (deleted) and the new one
+        names = [l for l in git(repo, "diff", "--name-only", "-z", "--no-renames", ref, check=False).split("\0")
+                 if l.strip()]
+        if not args.no_untracked:
+            names += [rel for rel in untracked_now()
+                      if rel not in pre_untracked and os.path.isfile(os.path.join(repo, rel))]
+            names += [rel for rel, _b, now in changed_preexisting() if now is not None]
+        if args.null:
+            sys.stdout.write("".join(n + "\0" for n in sorted(set(names))))
+        else:
+            for n in sorted(set(names)):
+                print(n)
+        return 0
+
+    label = args.label or os.path.basename(repo)
+    out = ["### Repo: %s (`%s`)" % (label, repo)]
+    out.append("_Diff basis: `%s`%s_" % (ref, " — this plan's changes only" if args.since else " — cumulative"))
+    out.append("")
+
+    tracked = git(repo, "diff", ref, check=False)
+
+    untracked_blocks = []
+    if not args.no_untracked:
+        for rel in untracked_now():
+            if rel in pre_untracked:
+                continue   # existed before this plan started
+            full = os.path.join(repo, rel)
+            if not os.path.isfile(full):
+                continue
+            # --no-index against /dev/null renders the file as an added-file diff. It exits 1 when
+            # there is a difference, which is the normal case here, so the return code is ignored.
+            d = subprocess.run(["git", "-C", repo, "diff", "--no-index", "--", os.devnull, rel],
+                               capture_output=True, text=True, errors="replace").stdout
+            if d.strip():
+                untracked_blocks.append(d)
+
+    preexisting_blocks = []
+    if not args.no_untracked:
+        import tempfile
+        for rel, blob, now in changed_preexisting():
+            with tempfile.NamedTemporaryFile("w", delete=False, suffix=".before") as tf:
+                tf.write(git(repo, "cat-file", "-p", blob, check=False))
+                before = tf.name
+            after = os.path.join(repo, rel) if now else os.devnull
+            d = subprocess.run(["git", "-C", repo, "diff", "--no-index", "--", before, after],
+                               capture_output=True, text=True, errors="replace").stdout
+            os.unlink(before)
+            if d.strip():
+                preexisting_blocks.append("# %s (untracked since an earlier step; changed by this one)\n%s" % (rel, d))
+
+    if not tracked.strip() and not untracked_blocks and not preexisting_blocks:
+        out.append("_No changes._")
+        print("\n".join(out))
+        return 0
+
+    if tracked.strip():
+        out.append("```diff")
+        out.append(tracked.rstrip("\n"))
+        out.append("```")
+        out.append("")
+
+    if preexisting_blocks:
+        out.append("#### Changed files that were untracked before this step (created by an earlier step)")
+        out.append("```diff")
+        out.append("\n".join(b.rstrip("\n") for b in preexisting_blocks))
+        out.append("```")
+        out.append("")
+
+    if untracked_blocks:
+        out.append("#### New (untracked) files — created by the implementer, never `git add`ed")
+        out.append("```diff")
+        out.append("\n".join(b.rstrip("\n") for b in untracked_blocks))
+        out.append("```")
+
+    print("\n".join(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

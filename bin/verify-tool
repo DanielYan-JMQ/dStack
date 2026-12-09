@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""verify-tool — deterministic prep, check, and remediation gates for /eureka:verify-run and /eureka:implement-fix.
+
+Subcommands:
+  prep      Discover upstream requirement/design/unit artifacts, extract REQ-N/FR-N IDs,
+            capture branch diff metadata (`verify-meta.json` + `verify-diff.patch`), and
+            auto-detect full vs. scoped re-verify mode (using fix-state.json when present).
+  check     Mechanically validate outputs/verify-report.md at 0 token cost.
+  fix-prep  Parse findings from outputs/verify-report.md (or --report qa-report.md) and
+            record pre_fix_ref + open findings in outputs/fix-state.json.
+  fix-gate  Verify outputs/fix-log.md accounts for every finding (FIXED/DEFERRED/REJECTED),
+            confirm DEFERRED/REJECTED records exist, run --test-cmd, and optionally commit.
+
+Exit: 0 pass · 1 check failures · 2 usage or missing target.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+from typing import Any, Optional
+
+FRONTEND_EXTS = (".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".sass", ".less", ".html", ".htm")
+FRONTEND_UI_DIRS = ("components/", "pages/", "views/", "ui/", "composables/", "hooks/", "stores/", "src/app/")
+BROWSER_CHECK_RE = re.compile(
+    r"\b(?:ui-probe|playwright|drive-run|cypress|browser|headless|chromium|chrome|e2e|screenshot)\b",
+    re.I,
+)
+BROWSER_DISCLOSURE_RE = re.compile(
+    r"\b(?:not checked|browser|ui-probe|playwright|drive-run|render|visual|headless|e2e|frontend)\b",
+    re.I,
+)
+
+REQUIRED_SECTIONS = (
+    "Summary",
+    "Requirement coverage",
+    "Executed checks",
+    "Findings",
+    "Needs proof",
+    "Verdict",
+)
+
+FILE_CITE_RE = re.compile(
+    r"`((?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_.-]*)):(\d+)(?:-(\d+))?`"
+)
+REQ_ID_RE = re.compile(r"\b((?:REQ|FR)-\d+)\b")
+PLACEHOLDER_RE = re.compile(
+    r"(?:<repo>|<slug>|<feature>|<file:line>|<cmd>|\bTBD\b|\bTODO\b|Not set yet\.?)",
+    re.I,
+)
+FENCE_RE = re.compile(r"```[^\n]*\n.*?```", re.S)
+FINDING_HEAD_RE = re.compile(
+    r"^(?:\s*[-*]\s*|###\s+)(?:\*\*)?(?:(F-\d+)\s*[:—-]\s*)?(?:\[?(P[0-3])\]?)(?:\*\*)?\b(.*)$"
+)
+PROOF_RE = re.compile(r"\bProof:(?:\*\*)?\s*L([1-5])\b([^\n]*)", re.I)
+CLOSURE_LINE_RE = re.compile(
+    r"^\s*[-*]\s*(?:\*\*)?(F-\d+)\b.*?\b(CLOSED|NOT CLOSED)\b(.*)$", re.I
+)
+FIX_LOG_LINE_RE = re.compile(
+    r"^\s*[-*]\s*(?:\*\*)?(F-\d+)\b[:—-]?(?:\*\*)?\s*[:—-]?\s*(?:\*\*)?(FIXED|DEFERRED|REJECTED)\b(.*)$",
+    re.I,
+)
+VERDICT_RE = re.compile(r"^\s*(?:\*\*)?VERDICT:(?:\*\*)?\s*(APPROVED|NEEDS REVISION)\s*$", re.M)
+BLOCKERS_RE = re.compile(r"^\s*(?:\*\*)?BLOCKERS:(?:\*\*)?\s*(\d+)\s*$", re.M)
+REQ_STATUS_RE = re.compile(r"\b((?:REQ|FR)-\d+)\b[^\n]*\b(PASS|FAIL|PARTIAL|UNVERIFIED)\b")
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"verify-tool: {msg}\n")
+    sys.exit(code)
+
+
+def run_cmd(cmd: list[str], cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def resolve_repo(feature_dir: str, repo_arg: Optional[str]) -> str:
+    if repo_arg:
+        r = os.path.realpath(repo_arg)
+        if not os.path.isdir(r):
+            die(f"repo does not exist: {repo_arg}")
+        return r
+    p = run_cmd(["git", "-C", feature_dir, "rev-parse", "--show-toplevel"])
+    if p.returncode == 0 and p.stdout.strip():
+        return os.path.realpath(p.stdout.strip())
+    return os.path.realpath(os.getcwd())
+
+
+def strip_fences(text: str) -> str:
+    return FENCE_RE.sub("", text)
+
+
+def parse_h2_sections(text: str) -> dict[str, str]:
+    clean = strip_fences(text)
+    sections: dict[str, str] = {}
+    cur: Optional[str] = None
+    buf: list[str] = []
+    for line in clean.splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            if cur is not None:
+                sections[cur] = "\n".join(buf).strip()
+            cur = m.group(1)
+            buf = []
+        elif cur is not None:
+            buf.append(line)
+    if cur is not None:
+        sections[cur] = "\n".join(buf).strip()
+    return sections
+
+
+def extract_upstream_reqs(feature_dir: str) -> tuple[Optional[str], list[str]]:
+    candidates = [
+        os.path.join(feature_dir, "outputs", "requirement.md"),
+        os.path.join(feature_dir, "outputs", "spec.md"),
+        os.path.join(feature_dir, "inputs", "requirement.md"),
+        os.path.join(feature_dir, "inputs", "spec.md"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            text = open(path, encoding="utf-8", errors="replace").read()
+            ids = sorted(
+                set(REQ_ID_RE.findall(strip_fences(text))),
+                key=lambda s: (s.split("-")[0], int(s.split("-")[1])),
+            )
+            if ids:
+                return os.path.relpath(path, feature_dir).replace("\\", "/"), ids
+    return None, []
+
+
+def detect_base_ref(repo: str, explicit_base: Optional[str]) -> str:
+    if explicit_base:
+        return explicit_base
+    for ref in ("main", "master", "origin/main", "origin/master"):
+        p = run_cmd(["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref])
+        if p.returncode == 0:
+            mb = run_cmd(["git", "-C", repo, "merge-base", ref, "HEAD"])
+            if mb.returncode == 0 and mb.stdout.strip():
+                head = run_cmd(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip()
+                if mb.stdout.strip() != head:
+                    return ref
+    p = run_cmd(["git", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD~1"])
+    if p.returncode == 0:
+        return "HEAD~1"
+    return "HEAD"
+
+
+def check_file_citations(text: str, repo: str, label: str) -> tuple[int, list[str]]:
+    errors: list[str] = []
+    count = 0
+    real_repo = os.path.realpath(repo)
+    line_cache: dict[str, int] = {}
+    for m in FILE_CITE_RE.finditer(strip_fences(text)):
+        rel, s1, s2 = m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else None
+        if rel.startswith(("http://", "https://")):
+            continue
+        count += 1
+        full = os.path.realpath(os.path.join(real_repo, rel))
+        try:
+            common = os.path.commonpath([real_repo, full])
+        except ValueError:
+            common = ""
+        if common != real_repo:
+            errors.append(f"{label}: citation escapes repo: `{rel}:{s1}`")
+            continue
+        if not os.path.isfile(full):
+            errors.append(f"{label}: cited file does not exist: `{rel}`")
+            continue
+        if full not in line_cache:
+            try:
+                line_cache[full] = len(open(full, encoding="utf-8", errors="replace").read().splitlines())
+            except OSError:
+                line_cache[full] = 0
+        max_l = line_cache[full]
+        end_l = s2 if s2 is not None else s1
+        if s1 < 1 or end_l < s1 or end_l > max_l:
+            cite = f"{rel}:{s1}-{s2}" if s2 else f"{rel}:{s1}"
+            errors.append(f"{label}: line citation `{cite}` out of bounds (file has {max_l} lines)")
+    return count, errors
+
+
+def parse_finding_blocks(findings_sec: str) -> list[tuple[str, str, str]]:
+    finding_blocks: list[tuple[str, str, str]] = []
+    cur_fid: Optional[str] = None
+    cur_sev: Optional[str] = None
+    cur_lines: list[str] = []
+    for line in findings_sec.splitlines():
+        fm = FINDING_HEAD_RE.match(line)
+        if fm:
+            if cur_sev is not None:
+                finding_blocks.append((cur_fid or f"finding#{len(finding_blocks) + 1}", cur_sev, "\n".join(cur_lines)))
+            cur_fid = fm.group(1)
+            cur_sev = fm.group(2)
+            cur_lines = [fm.group(3)]
+        elif cur_sev is not None:
+            cur_lines.append(line)
+    if cur_sev is not None:
+        finding_blocks.append((cur_fid or f"finding#{len(finding_blocks) + 1}", cur_sev, "\n".join(cur_lines)))
+    return finding_blocks
+
+
+def dirty_files_outside_agora(repo: str, fdir: str) -> list[str]:
+    p = run_cmd(["git", "-C", repo, "status", "--porcelain", "-uall"])
+    if p.returncode != 0:
+        return []
+    real_repo = os.path.realpath(repo)
+    frel = ""
+    try:
+        if os.path.commonpath([real_repo, fdir]) == real_repo:
+            frel = os.path.relpath(fdir, real_repo).replace("\\", "/").rstrip("/") + "/"
+    except ValueError:
+        pass
+    dirty: list[str] = []
+    for ln in p.stdout.splitlines():
+        if len(ln) >= 4:
+            fp = ln[3:].strip().split(" -> ")[-1]
+            if frel and (fp.startswith(frel) or fp == frel.rstrip("/")):
+                continue
+            if fp.startswith("docs/agora/"):
+                continue
+            dirty.append(fp)
+    return dirty
+
+
+def _find_package_dir(repo: str, rel_files: list[str]) -> Optional[str]:
+    """Find the nearest package.json directory covering changed frontend files (or repo root)."""
+    real_repo = os.path.realpath(repo)
+    for rel in rel_files:
+        cur = os.path.dirname(os.path.join(real_repo, rel))
+        while True:
+            if os.path.isfile(os.path.join(cur, "package.json")):
+                return cur
+            if os.path.realpath(cur) == real_repo or cur == os.path.dirname(cur):
+                break
+            cur = os.path.dirname(cur)
+    if os.path.isfile(os.path.join(real_repo, "package.json")):
+        return real_repo
+    return None
+
+
+def detect_frontend_surface(repo: str, changed_files: list[str]) -> dict[str, Any]:
+    """Deterministically detect frontend (React/Vue/Svelte/web) changes and available UI verification tools."""
+    real_repo = os.path.realpath(repo)
+    ext_hits = [f for f in changed_files if f.lower().endswith(FRONTEND_EXTS)]
+    pkg_dir = _find_package_dir(real_repo, ext_hits or changed_files)
+
+    framework: Optional[str] = None
+    pkg_rel = "."
+    scripts: dict[str, str] = {}
+    deps: dict[str, str] = {}
+    has_playwright = False
+
+    if pkg_dir and os.path.isfile(os.path.join(pkg_dir, "package.json")):
+        pkg_rel = os.path.relpath(pkg_dir, real_repo).replace("\\", "/")
+        try:
+            pkg = json.load(open(os.path.join(pkg_dir, "package.json"), encoding="utf-8"))
+        except Exception:
+            pkg = {}
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        for k in ("dependencies", "devDependencies", "peerDependencies"):
+            if isinstance(pkg.get(k), dict):
+                deps.update(pkg[k])
+        if any(k in deps for k in ("vue", "nuxt", "@vitejs/plugin-vue")):
+            framework = "vue"
+        elif any(k in deps for k in ("react", "react-dom", "next", "@remix-run/react", "preact")):
+            framework = "react"
+        elif any(k in deps for k in ("svelte", "@sveltejs/kit")):
+            framework = "svelte"
+        elif "@angular/core" in deps:
+            framework = "angular"
+        has_playwright = any(k in deps for k in ("playwright", "@playwright/test"))
+
+    ui_dir_hits: list[str] = []
+    if framework:
+        for f in changed_files:
+            low = f.lower()
+            if low.endswith((".ts", ".js", ".mjs")) and any(d in low for d in FRONTEND_UI_DIRS):
+                ui_dir_hits.append(f)
+
+    frontend_files = sorted(set(ext_hits + ui_dir_hits))
+    if not frontend_files:
+        return {"detected": False}
+
+    if not framework:
+        if any(f.lower().endswith(".vue") for f in frontend_files):
+            framework = "vue"
+        elif any(f.lower().endswith((".tsx", ".jsx")) for f in frontend_files):
+            framework = "react"
+        elif any(f.lower().endswith(".svelte") for f in frontend_files):
+            framework = "svelte"
+        else:
+            framework = "web"
+
+    search_dirs = [d for d in (pkg_dir, real_repo) if d]
+    if not has_playwright:
+        for d in search_dirs:
+            if glob.glob(os.path.join(d, "playwright.config.*")):
+                has_playwright = True
+                break
+
+    pm = "npm run"
+    if pkg_dir:
+        if os.path.isfile(os.path.join(pkg_dir, "pnpm-lock.yaml")) or os.path.isfile(os.path.join(real_repo, "pnpm-lock.yaml")):
+            pm = "pnpm run"
+        elif os.path.isfile(os.path.join(pkg_dir, "yarn.lock")) or os.path.isfile(os.path.join(real_repo, "yarn.lock")):
+            pm = "yarn"
+        elif os.path.isfile(os.path.join(pkg_dir, "bun.lockb")) or os.path.isfile(os.path.join(pkg_dir, "bun.lock")):
+            pm = "bun run"
+
+    def pick_script(names: tuple[str, ...]) -> Optional[str]:
+        for name in names:
+            if name in scripts:
+                return f"{pm} {name}"
+        return None
+
+    typecheck_cmd = pick_script(("typecheck", "type-check", "check-types", "tsc"))
+    if not typecheck_cmd and pkg_dir and os.path.isfile(os.path.join(pkg_dir, "tsconfig.json")):
+        if "vue-tsc" in deps:
+            typecheck_cmd = "npx vue-tsc --noEmit"
+        elif "typescript" in deps:
+            typecheck_cmd = "npx tsc --noEmit"
+
+    build_cmd = pick_script(("build",))
+    e2e_cmd = pick_script(("test:e2e", "e2e", "playwright", "test:ui"))
+    dev_cmd = pick_script(("preview", "dev", "start"))
+
+    drive_skills = sorted(
+        os.path.basename(os.path.dirname(p))
+        for p in glob.glob(os.path.join(real_repo, ".claude", "skills", "drive-*", "SKILL.md"))
+    )
+
+    return {
+        "detected": True,
+        "framework": framework,
+        "package_dir": pkg_rel,
+        "frontend_files": frontend_files,
+        "typecheck_cmd": typecheck_cmd,
+        "build_cmd": build_cmd,
+        "e2e_cmd": e2e_cmd,
+        "dev_cmd": dev_cmd,
+        "has_playwright": has_playwright,
+        "drive_skills": drive_skills,
+    }
+
+
+def cmd_prep(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    out_dir = os.path.join(fdir, "outputs")
+    os.makedirs(out_dir, exist_ok=True)
+    repo = resolve_repo(fdir, args.repo)
+
+    branch = run_cmd(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip() or "?"
+    head_full = run_cmd(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip() or ""
+    head = run_cmd(["git", "-C", repo, "rev-parse", "--short", "HEAD"]).stdout.strip() or "?"
+
+    # Auto-detect scoped re-verify from outputs/fix-state.json when --since is omitted
+    fix_state_path = os.path.join(out_dir, "fix-state.json")
+    fix_state: dict[str, Any] = {}
+    if os.path.isfile(fix_state_path):
+        try:
+            fix_state = json.load(open(fix_state_path, encoding="utf-8"))
+        except Exception:
+            fix_state = {}
+
+    effective_since = args.since
+    if not effective_since and fix_state.get("pre_fix_ref") and head_full and fix_state["pre_fix_ref"] != head_full:
+        effective_since = fix_state["pre_fix_ref"]
+
+    base = detect_base_ref(repo, effective_since or args.base)
+    diff_spec = f"{base}...HEAD" if not effective_since else f"{effective_since}..HEAD"
+    diff_res = run_cmd(["git", "-C", repo, "diff", "--name-only", diff_spec])
+    if diff_res.returncode != 0:
+        diff_spec = f"{base}..HEAD"
+        diff_res = run_cmd(["git", "-C", repo, "diff", "--name-only", diff_spec])
+    changed_files = [
+        ln.strip() for ln in diff_res.stdout.splitlines()
+        if ln.strip() and not ln.strip().startswith("docs/agora/")
+    ]
+
+    patch_res = run_cmd(["git", "-C", repo, "diff", diff_spec, "--", ".", ":(exclude)docs/agora"])
+    patch_path = os.path.join(out_dir, "verify-diff.patch")
+    with open(patch_path, "w", encoding="utf-8") as fh:
+        fh.write(patch_res.stdout or "")
+
+    req_source, req_ids = extract_upstream_reqs(fdir)
+
+    prior_report = os.path.join(out_dir, "verify-report.md")
+    mode = "full"
+    prior_verdict = None
+    if effective_since:
+        mode = "reverify"
+    if os.path.isfile(prior_report):
+        prev_txt = open(prior_report, encoding="utf-8", errors="replace").read()
+        vm = VERDICT_RE.search(prev_txt)
+        if vm:
+            prior_verdict = vm.group(1)
+            if prior_verdict == "NEEDS REVISION":
+                mode = "reverify"
+
+    upstream = []
+    for rel in (
+        "outputs/requirement.md",
+        "outputs/spec.md",
+        "outputs/design.md",
+        "outputs/questions.md",
+        "outputs/fix-log.md",
+        "outputs/follow-ups.md",
+        "inputs/verify.md",
+    ):
+        if os.path.isfile(os.path.join(fdir, rel)):
+            upstream.append(rel)
+
+    fixed_blockers = fix_state.get("fixed_blockers", []) if mode == "reverify" else []
+    frontend_surface = detect_frontend_surface(repo, changed_files)
+
+    meta: dict[str, Any] = {
+        "feature_dir": fdir,
+        "repo": repo,
+        "branch": branch,
+        "head": head,
+        "base": base,
+        "since": effective_since,
+        "diff_spec": diff_spec,
+        "mode": mode,
+        "prior_verdict": prior_verdict,
+        "fixed_blockers": fixed_blockers,
+        "changed_files": changed_files,
+        "frontend_surface": frontend_surface,
+        "req_source": req_source,
+        "req_ids": req_ids,
+        "upstream": upstream,
+        "diff_patch": os.path.relpath(patch_path, fdir).replace("\\", "/"),
+        "prepared_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    meta_path = os.path.join(out_dir, "verify-meta.json")
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+        fh.write("\n")
+
+    if args.json:
+        print(json.dumps(meta, indent=2))
+        return 0
+
+    print(f"VERIFY-PREP: {fdir}")
+    print(f"  repo:          {repo} ({branch} @ {head}, base={base}, mode={mode})")
+    print(f"  changed_files: {len(changed_files)} ({', '.join(changed_files[:6]) or 'none'})")
+    if frontend_surface.get("detected"):
+        fs = frontend_surface
+        parts = [f"{fs['framework']} ({fs['package_dir']})"]
+        if fs.get("typecheck_cmd"):
+            parts.append(f"typecheck={fs['typecheck_cmd']}")
+        if fs.get("build_cmd"):
+            parts.append(f"build={fs['build_cmd']}")
+        parts.append(f"playwright={'yes' if fs.get('has_playwright') else 'no'}")
+        parts.append(f"drive={','.join(fs.get('drive_skills') or []) or 'none'}")
+        print(f"  frontend:      {' · '.join(parts)}")
+    print(f"  req_ids:       {', '.join(req_ids) or 'none'} ({req_source or 'no upstream reqs'})")
+    print(f"  diff_patch:    {patch_path}")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    if not os.path.isdir(fdir):
+        die(f"feature directory does not exist: {args.feature_dir}")
+    repo = resolve_repo(fdir, args.repo)
+
+    report_path = os.path.join(fdir, "outputs", "verify-report.md")
+    meta_path = os.path.join(fdir, "outputs", "verify-meta.json")
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not os.path.isfile(report_path):
+        errors.append("missing outputs/verify-report.md")
+        return emit_check(args, fdir, errors, warnings, None, None, 0, 0)
+
+    text = open(report_path, encoding="utf-8").read()
+    clean = strip_fences(text)
+    sections = parse_h2_sections(text)
+
+    mode = "full"
+    expected_reqs: list[str] = []
+    expected_closures: list[str] = []
+    frontend_surface: dict[str, Any] = {}
+    if os.path.isfile(meta_path):
+        try:
+            meta = json.load(open(meta_path, encoding="utf-8"))
+            mode = meta.get("mode", "full")
+            expected_reqs = meta.get("req_ids", [])
+            expected_closures = meta.get("fixed_blockers", [])
+            frontend_surface = meta.get("frontend_surface") or {}
+        except Exception:
+            pass
+    if not expected_reqs:
+        _, expected_reqs = extract_upstream_reqs(fdir)
+
+    # 1. Required sections
+    for sec in REQUIRED_SECTIONS:
+        if sec not in sections or not sections[sec].strip():
+            errors.append(f"outputs/verify-report.md missing or empty `## {sec}` section")
+    if mode == "reverify" and (
+        "Closure verdicts" not in sections or not sections["Closure verdicts"].strip()
+    ):
+        errors.append("reverify mode requires non-empty `## Closure verdicts` section")
+
+    # 2. Placeholders
+    for m in PLACEHOLDER_RE.finditer(clean):
+        errors.append(f"outputs/verify-report.md contains unfilled placeholder: `{m.group(0)}`")
+
+    # 3. File:line citations grounded in repo
+    cite_count, cite_errs = check_file_citations(text, repo, "outputs/verify-report.md")
+    errors.extend(cite_errs)
+    if cite_count == 0:
+        errors.append("outputs/verify-report.md has zero `path:line` citations grounded in repo code")
+
+    # 4. Requirement traceability
+    req_sec = sections.get("Requirement coverage", "")
+    req_statuses: dict[str, str] = {}
+    for m in REQ_STATUS_RE.finditer(req_sec):
+        req_statuses[m.group(1)] = m.group(2)
+    for rid in expected_reqs:
+        if rid not in req_statuses:
+            errors.append(f"outputs/verify-report.md `## Requirement coverage` missing status (PASS/FAIL/PARTIAL/UNVERIFIED) for `{rid}`")
+
+    # 5. Executed checks must show real commands (backticked command + exit/pass/fail count)
+    exec_sec = sections.get("Executed checks", "")
+    if not re.search(r"`[^`\n]+`", exec_sec):
+        errors.append("outputs/verify-report.md `## Executed checks` must list at least one executed command in backticks")
+
+    # 6. Findings proof-level & blocker counting (supports both single-line and multi-line finding blocks)
+    findings_sec = sections.get("Findings", "")
+    finding_blocks = parse_finding_blocks(findings_sec)
+
+    gating_blockers = 0
+    for fid, sev, body in finding_blocks:
+        pm = PROOF_RE.search(body)
+        if sev in ("P0", "P1"):
+            if not pm:
+                errors.append(f"outputs/verify-report.md {fid} ({sev}) missing `Proof: L<1-5>` evidence")
+                gating_blockers += 1
+                continue
+            lvl = int(pm.group(1))
+            proof_tail = pm.group(2).strip()
+            if lvl in (4, 5) and not re.search(r"`[^`]+`|\b(?:test|exit|passed|failed|assert|python|node|pytest|unittest|go test|npm|bash|ui-probe|playwright|cypress|drive-run|tsc|vue-tsc|vite|chrome|browser|console\.error|pageerror|http)\b", proof_tail, re.I):
+                errors.append(f"outputs/verify-report.md {fid} claims Proof: L{lvl} without naming a command or test outcome")
+            if sev == "P0":
+                gating_blockers += 1
+            elif sev == "P1":
+                if lvl <= 2:
+                    errors.append(f"outputs/verify-report.md {fid} is P1 at L{lvl}; move unproved L1/L2 leads to `## Needs proof` (do not list under `## Findings`)")
+                else:
+                    gating_blockers += 1
+
+    # Check Closure verdicts for NOT CLOSED blockers and verify all fixed blockers were re-verified
+    closure_sec = sections.get("Closure verdicts", "")
+    seen_closures: set[str] = set()
+    for line in closure_sec.splitlines():
+        cm = CLOSURE_LINE_RE.match(line)
+        if not cm:
+            continue
+        fid, state, rest = cm.group(1), cm.group(2).upper(), cm.group(3)
+        seen_closures.add(fid)
+        if state == "NOT CLOSED" and re.search(r"\bP[01]\b", rest):
+            gating_blockers += 1
+    if mode == "reverify":
+        for fid in expected_closures:
+            if fid not in seen_closures:
+                errors.append(f"outputs/verify-report.md `## Closure verdicts` missing verdict (CLOSED/NOT CLOSED) for fixed blocker `{fid}`")
+
+    # 7. Verdict & Blockers consistency
+    verdict_sec = sections.get("Verdict", "")
+    vm = VERDICT_RE.search(verdict_sec)
+    bm = BLOCKERS_RE.search(verdict_sec)
+    verdict = vm.group(1) if vm else None
+    declared_blockers = int(bm.group(1)) if bm else None
+
+    if verdict is None:
+        errors.append("outputs/verify-report.md `## Verdict` missing `VERDICT: APPROVED | NEEDS REVISION`")
+    if declared_blockers is None:
+        errors.append("outputs/verify-report.md `## Verdict` missing `BLOCKERS: <n>`")
+    elif declared_blockers != gating_blockers:
+        errors.append(
+            f"outputs/verify-report.md declares `BLOCKERS: {declared_blockers}` but counted {gating_blockers} gating P0 / P1(L3+) blocker(s)"
+        )
+
+    failing_reqs = [rid for rid, st in req_statuses.items() if st in ("FAIL", "UNVERIFIED")]
+    if verdict == "APPROVED":
+        if gating_blockers > 0:
+            errors.append(f"outputs/verify-report.md cannot declare `VERDICT: APPROVED` with {gating_blockers} gating blocker(s)")
+        if failing_reqs:
+            errors.append(f"outputs/verify-report.md cannot declare `VERDICT: APPROVED` while {', '.join(failing_reqs)} is FAIL/UNVERIFIED")
+        if mode == "full" and frontend_surface.get("detected"):
+            needs_sec = sections.get("Needs proof", "")
+            has_browser_exec = bool(BROWSER_CHECK_RE.search(exec_sec))
+            has_browser_disc = bool(BROWSER_DISCLOSURE_RE.search(needs_sec))
+            if not has_browser_exec and not has_browser_disc:
+                fw = frontend_surface.get("framework") or "frontend"
+                errors.append(
+                    f"outputs/verify-report.md approves {fw} UI changes without a browser check in `## Executed checks` (drive-run/playwright/ui-probe) or a `Not checked` browser disclosure in `## Needs proof`"
+                )
+
+    # 8. Read-only invariant: no modified files outside docs/agora/
+    dirty = dirty_files_outside_agora(repo, fdir)
+    if dirty and not args.allow_dirty:
+        errors.append(f"verify-run is read-only; modified files outside docs/agora/: {', '.join(dirty[:5])}")
+
+    return emit_check(args, fdir, errors, warnings, verdict, declared_blockers, cite_count, len(req_statuses))
+
+
+def cmd_fix_prep(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    out_dir = os.path.join(fdir, "outputs")
+    os.makedirs(out_dir, exist_ok=True)
+    repo = resolve_repo(fdir, args.repo)
+
+    report_path = os.path.realpath(args.report) if args.report else os.path.join(out_dir, "verify-report.md")
+    if not os.path.isfile(report_path):
+        die(f"findings report does not exist: {report_path}")
+
+    dirty = dirty_files_outside_agora(repo, fdir)
+    if dirty and not args.allow_dirty:
+        die(f"working tree has uncommitted changes outside docs/agora/: {', '.join(dirty[:5])} (commit or pass --allow-dirty)", code=1)
+
+    text = open(report_path, encoding="utf-8").read()
+    sections = parse_h2_sections(text)
+    findings_sec = sections.get("Findings", text)
+    blocks = parse_finding_blocks(findings_sec)
+    if not blocks:
+        die(f"no findings (F-N / P0-P3) found in {report_path}", code=1)
+
+    pre_fix_ref = run_cmd(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip()
+    if not pre_fix_ref:
+        die("could not resolve git HEAD in repo")
+
+    findings = []
+    for fid, sev, body in blocks:
+        first_line = body.splitlines()[0].strip(" —-:") if body.splitlines() else ""
+        findings.append({"id": fid, "severity": sev, "summary": first_line[:160]})
+
+    state: dict[str, Any] = {
+        "feature_dir": fdir,
+        "repo": repo,
+        "report": os.path.relpath(report_path, fdir).replace("\\", "/") if os.path.commonpath([fdir, report_path]) == fdir else report_path,
+        "pre_fix_ref": pre_fix_ref,
+        "findings": findings,
+        "fixed_blockers": [],
+        "fix_commit": None,
+        "prepared_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    state_path = os.path.join(out_dir, "fix-state.json")
+    with open(state_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+        fh.write("\n")
+
+    if args.json:
+        print(json.dumps(state, indent=2))
+        return 0
+
+    print(f"FIX-PREP: {fdir}")
+    print(f"  report:      {report_path}")
+    print(f"  pre_fix_ref: {pre_fix_ref[:10]}")
+    print(f"  findings:    {len(findings)} ({', '.join(f['id'] + ':' + f['severity'] for f in findings)})")
+    return 0
+
+
+def cmd_fix_gate(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    out_dir = os.path.join(fdir, "outputs")
+    repo = resolve_repo(fdir, args.repo)
+
+    state_path = os.path.join(out_dir, "fix-state.json")
+    log_path = os.path.join(out_dir, "fix-log.md")
+    if not os.path.isfile(state_path):
+        die("missing outputs/fix-state.json (run `verify-tool fix-prep` first)")
+    state = json.load(open(state_path, encoding="utf-8"))
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not os.path.isfile(log_path):
+        errors.append("missing outputs/fix-log.md")
+        return emit_fix_gate(args, fdir, errors, warnings, {}, [], None)
+
+    log_text = open(log_path, encoding="utf-8").read()
+    clean_log = strip_fences(log_text)
+    dispositions: dict[str, str] = {}
+    disposition_blocks: list[tuple[str, str, str]] = []
+    cur_disp: Optional[tuple[str, str, list[str]]] = None
+    for line in clean_log.splitlines():
+        m = FIX_LOG_LINE_RE.match(line)
+        if m:
+            if cur_disp is not None:
+                disposition_blocks.append((cur_disp[0], cur_disp[1], " ".join(cur_disp[2]).strip()))
+            fid, st = m.group(1), m.group(2).upper()
+            dispositions[fid] = st
+            cur_disp = (fid, st, [line.strip()])
+        elif cur_disp is not None:
+            s = line.strip()
+            if not s or s.startswith("#") or re.match(r"^[-*]\s+", line):
+                disposition_blocks.append((cur_disp[0], cur_disp[1], " ".join(cur_disp[2]).strip()))
+                cur_disp = None
+            else:
+                cur_disp[2].append(s)
+    if cur_disp is not None:
+        disposition_blocks.append((cur_disp[0], cur_disp[1], " ".join(cur_disp[2]).strip()))
+
+    sev_by_id = {f["id"]: f["severity"] for f in state.get("findings", [])}
+    for fid in sev_by_id:
+        if fid not in dispositions:
+            errors.append(f"outputs/fix-log.md missing disposition (FIXED/DEFERRED/REJECTED) for `{fid}`")
+
+    # Verify every cited file:line in fix-log.md is real, and aggregate test run is recorded
+    _, log_cite_errs = check_file_citations(log_text, repo, "outputs/fix-log.md")
+    errors.extend(log_cite_errs)
+    if not re.search(r"`[^`\n]+`", clean_log):
+        errors.append("outputs/fix-log.md must record the executed native test command in backticks")
+
+    deferred = [fid for fid, st in dispositions.items() if st == "DEFERRED"]
+    rejected = [fid for fid, st in dispositions.items() if st == "REJECTED"]
+    fixed = [fid for fid, st in dispositions.items() if st == "FIXED"]
+    disposition_lines: list[str] = []
+    for fid, st, full_block in disposition_blocks:
+        if st == "FIXED" and not FILE_CITE_RE.search(full_block):
+            errors.append(f"outputs/fix-log.md FIXED entry for `{fid}` must cite an exact `file:line`")
+        # Extract clean complete first sentence for git commit trailer (never chop mid-sentence)
+        plain = re.sub(r"\s+", " ", full_block.lstrip("-* ").replace("**", "")).strip()
+        sm = re.match(r"^(.+?\.)(?:\s|$)", plain)
+        disposition_lines.append(sm.group(1) if sm else plain)
+
+    if deferred:
+        fu_path = os.path.join(out_dir, "follow-ups.md")
+        fu_txt = open(fu_path, encoding="utf-8").read() if os.path.isfile(fu_path) else ""
+        for fid in deferred:
+            if not re.search(rf"\b{re.escape(fid)}\b", fu_txt):
+                errors.append(f"DEFERRED finding `{fid}` must be recorded in outputs/follow-ups.md")
+
+    if rejected:
+        iv_path = os.path.join(fdir, "inputs", "verify.md")
+        iv_txt = open(iv_path, encoding="utf-8").read() if os.path.isfile(iv_path) else ""
+        for fid in rejected:
+            if not re.search(rf"\b{re.escape(fid)}\b", iv_txt):
+                errors.append(f"REJECTED finding `{fid}` must be ratified in inputs/verify.md so verify-run does not re-flag it")
+
+    dirty = dirty_files_outside_agora(repo, fdir)
+    pre_ref = state.get("pre_fix_ref", "")
+    committed_since = []
+    if pre_ref:
+        dp = run_cmd(["git", "-C", repo, "diff", "--name-only", f"{pre_ref}..HEAD"])
+        if dp.returncode == 0:
+            committed_since = [ln.strip() for ln in dp.stdout.splitlines() if ln.strip() and not ln.strip().startswith("docs/agora/")]
+    changed_all = sorted(set(dirty) | set(committed_since))
+    if fixed and not changed_all:
+        errors.append("findings marked FIXED in outputs/fix-log.md, but zero code/test files changed")
+
+    # Run declared test command when provided
+    if args.test_cmd and not errors:
+        tp = subprocess.run(args.test_cmd, shell=True, cwd=repo, capture_output=True, text=True)
+        if tp.returncode != 0:
+            tail = (tp.stderr or tp.stdout or "").strip().splitlines()[-3:]
+            errors.append(f"test command failed (exit {tp.returncode}): {' | '.join(tail)}")
+
+    # Optional commit of changed repo files outside docs/agora/ with itemized disposition body
+    fix_commit = state.get("fix_commit")
+    if args.commit and not errors and dirty:
+        add_p = run_cmd(["git", "-C", repo, "add", "--", *dirty])
+        if add_p.returncode != 0:
+            errors.append(f"git add failed: {add_p.stderr.strip()}")
+        else:
+            slug = os.path.basename(fdir)
+            ids_str = ", ".join(fixed) if fixed else "findings"
+            subject = f"fix({slug}): resolve {ids_str}"
+            body_lines = [ln.lstrip("-* ").replace("**", "") for ln in disposition_lines]
+            msg = subject + ("\n\n" + "\n".join(f"- {b}" for b in body_lines) if body_lines else "")
+            cp = run_cmd(["git", "-C", repo, "commit", "--only", "-m", msg, "--", *dirty])
+            if cp.returncode != 0:
+                errors.append(f"git commit failed: {cp.stderr.strip()}")
+            else:
+                fix_commit = run_cmd(["git", "-C", repo, "rev-parse", "--short", "HEAD"]).stdout.strip()
+
+    if not errors:
+        state["dispositions"] = dispositions
+        state["fixed_blockers"] = [fid for fid in fixed if sev_by_id.get(fid) in ("P0", "P1")]
+        state["fix_commit"] = fix_commit
+        state["changed_files"] = changed_all
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+            fh.write("\n")
+
+    return emit_fix_gate(args, fdir, errors, warnings, dispositions, changed_all, fix_commit)
+
+
+def emit_fix_gate(
+    args: argparse.Namespace,
+    fdir: str,
+    errors: list[str],
+    warnings: list[str],
+    dispositions: dict[str, str],
+    changed_files: list[str],
+    fix_commit: Optional[str],
+) -> int:
+    passed = len(errors) == 0
+    res = {
+        "feature_dir": fdir,
+        "status": "PASS" if passed else "FAIL",
+        "dispositions": dispositions,
+        "changed_files": changed_files,
+        "fix_commit": fix_commit,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if passed else 1
+    print(
+        f"FIX-GATE: {'PASS' if passed else 'FAIL'} "
+        f"({len(dispositions)} findings, {len(changed_files)} files, "
+        f"commit={fix_commit or 'uncommitted'}, {len(errors)} errors, {len(warnings)} warnings)"
+    )
+    for e in errors:
+        print(f"  ERROR: {e}")
+    for w in warnings:
+        print(f"  WARN:  {w}")
+    return 0 if passed else 1
+
+
+def emit_check(
+    args: argparse.Namespace,
+    fdir: str,
+    errors: list[str],
+    warnings: list[str],
+    verdict: Optional[str],
+    blockers: Optional[int],
+    citations: int,
+    reqs_covered: int,
+) -> int:
+    passed = len(errors) == 0
+    res = {
+        "feature_dir": fdir,
+        "status": "PASS" if passed else "FAIL",
+        "verdict": verdict,
+        "blockers": blockers,
+        "reqs_covered": reqs_covered,
+        "citations": citations,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if passed else 1
+    print(
+        f"VERIFY-CHECK: {'PASS' if passed else 'FAIL'} "
+        f"(verdict={verdict or '?'}, blockers={blockers if blockers is not None else '?'}, "
+        f"{reqs_covered} REQs, {citations} citations, {len(errors)} errors, {len(warnings)} warnings)"
+    )
+    for e in errors:
+        print(f"  ERROR: {e}")
+    for w in warnings:
+        print(f"  WARN:  {w}")
+    return 0 if passed else 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="verify-tool", description="Deterministic prep and check for verify-run")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp = sub.add_parser("prep", help="Discover upstream requirements/diff and write verify-meta.json")
+    sp.add_argument("--feature-dir", required=True)
+    sp.add_argument("--repo", default=None)
+    sp.add_argument("--base", default=None)
+    sp.add_argument("--since", default=None, help="Scoped re-verify diff starting from this git ref")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_prep)
+
+    sc = sub.add_parser("check", help="Validate outputs/verify-report.md mechanically")
+    sc.add_argument("--feature-dir", required=True)
+    sc.add_argument("--repo", default=None)
+    sc.add_argument("--allow-dirty", action="store_true")
+    sc.add_argument("--json", action="store_true")
+    sc.set_defaults(func=cmd_check)
+
+    sfp = sub.add_parser("fix-prep", help="Parse findings from a verify/QA report and record pre-fix ref")
+    sfp.add_argument("--feature-dir", required=True)
+    sfp.add_argument("--repo", default=None)
+    sfp.add_argument("--report", default=None, help="Findings report path (default: outputs/verify-report.md)")
+    sfp.add_argument("--allow-dirty", action="store_true")
+    sfp.add_argument("--json", action="store_true")
+    sfp.set_defaults(func=cmd_fix_prep)
+
+    sfg = sub.add_parser("fix-gate", help="Validate fix-log dispositions, run tests, and optionally commit fixes")
+    sfg.add_argument("--feature-dir", required=True)
+    sfg.add_argument("--repo", default=None)
+    sfg.add_argument("--test-cmd", default=None)
+    sfg.add_argument("--commit", action="store_true")
+    sfg.add_argument("--json", action="store_true")
+    sfg.set_defaults(func=cmd_fix_gate)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

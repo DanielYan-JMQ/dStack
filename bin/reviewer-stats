@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""
+reviewer-stats — detect a reviewer that is not adding information.
+
+The convergence rule is "both reviewers approve", which silently degrades when one reviewer
+approves everything: a 3-agent stage becomes a 2-agent one, and nobody notices. This reads the
+artifacts the loop already writes (no extra model calls) and reports, per reviewer:
+
+  * how many reviews it produced and how many blockers it EVER raised;
+  * **divergence events** — rounds where it approved while another reviewer raised P0/P1 blockers
+    on the same artifact. That is the signal that matters: approving something another reviewer
+    blocked is evidence of a missing dissent threshold, not of clean code.
+  * how many **suggestions** it made — because zero-blockers-with-divergence splits into two very
+    different diagnoses, with different remedies:
+
+    - **NON-INFORMATIVE** (no blockers AND no suggestions): a rubber stamp — template-shaped
+      approvals with nothing in them (the shape of antigravity's 267-byte reviews). Replace the
+      model, and check the preset can actually read files (probe-preset-capabilities.sh) — a
+      reviewer that cannot verify anything approves everything. (Note: aggregated over a whole run
+      a weak reviewer usually lands in NON-GATING instead, since even text-only reasoning produces
+      a few suggestions; NON-INFORMATIVE is the extreme case.)
+    - **NON-GATING** (no blockers but real suggestions): the reviewer verifies and contributes, but
+      never blocks — so the gate is one reviewer, knowingly. Motivating case: reviewer C
+      (claude-sonnet) on PROJ-42 — 0 blockers across 5 reviews with 2 divergences, yet all six of its
+      suggestions were real and applied and it caught a factual error in the implementer's notes.
+      Remedy is a judgment call: accept it as a suggestions-generator, upgrade the model, or widen
+      its blocker definition. Do NOT read "both approved" as two independent gates.
+
+Also flags, informationally (never gating, never counted toward --strict):
+
+  * **NEVER-APPROVES** — >=4 reviews, 0 approvals: as uninformative as never blocking; check
+    whether the reviewer's bar is calibrated or it is re-litigating settled findings.
+  * **THIN-APPROVAL** — an APPROVED review under 30% of that reviewer's own median review size
+    (needs >=3 reviews for the median to mean anything): a suspiciously light sign-off after
+    substantive, finding-bearing reviews from the same reviewer.
+
+Filename contract: `review_<a|b|c>.md`, optionally with a variant suffix introduced by `_` or `-`
+(`review_b_raw.md`, `review_c-raw.md`, `review_a_draft.md`). Anything else that merely looks like a
+review (`review*.md`, case-insensitive) but does not match the contract is an unrecognized
+review-like file: uncounted, reported as a WARNING (human output) / under `unrecognized` (JSON),
+and — with --strict — an exit-5 condition on its own, because an unrecognized file means the numbers
+above may be silently wrong (motivating case, PROJ-57: an orchestrator wrote `review_c-raw.md` under
+the old underscore-only contract; it was invisible to this tool while carrying a real P1).
+
+The human output also prints **coverage** (how many review files were found across how many
+rounds) and, per round, a NOTE when a reviewer seen elsewhere in the same stage is missing from
+that round — a gap in the record, or a legitimately single-reviewer round.
+
+Usage:
+  reviewer-stats --feature-dir docs/agora/<feature> [--json] [--min-reviews N] [--strict]
+
+Exit: 0 ok · 2 usage/missing · 5 (with --strict) a reviewer was flagged (either kind) or any
+review-like file is unrecognized.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+VERDICT_RE = re.compile(r"^\s*\**VERDICT:\**\s*(.+?)\s*$", re.M)
+SUGG_HEAD_RE = re.compile(r"^#+\s*Suggestions\b.*$", re.M)
+BLOCKERS_RE = re.compile(r"^\s*\**BLOCKERS:\**\s*(\d+)", re.M)
+# Contract: review_<a|b|c>.md, optionally with a variant suffix after `_` or `-`
+# (review_b_raw.md, review_c-raw.md, review_a_draft.md). Anything else review-like
+# is reported as unrecognized — an unrecognized file means these numbers may be wrong.
+REVIEW_FILE_RE = re.compile(r"^review_([abc])(?:[_-].*)?\.md$")
+LOOSE_REVIEW_RE = re.compile(r"^review.*\.md$", re.I)
+
+
+def count_suggestions(text):
+    """Bullets under a Suggestions heading, excluding 'None' placeholders."""
+    m = SUGG_HEAD_RE.search(text)
+    if not m:
+        return 0
+    body = text[m.end():]
+    nxt = re.search(r"^(#|VERDICT:)", body, re.M)
+    if nxt:
+        body = body[:nxt.start()]
+    n = 0
+    for line in body.splitlines():
+        s = line.strip()
+        if s.startswith("- ") and not re.match(r"^- +\*{0,2}none\b", s, re.I):
+            n += 1
+    return n
+
+
+def parse_review(path):
+    """Return (verdict, blockers, suggestions, nbytes); (None, None, 0, 0) if unreadable."""
+    try:
+        with open(path, errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None, None, 0, 0
+    if not text.strip():
+        return "EMPTY", None, 0, len(text)
+    v = VERDICT_RE.findall(text)
+    b = BLOCKERS_RE.findall(text)
+    verdict = v[-1].strip().strip("*` ").upper() if v else None
+    blockers = int(b[-1]) if b else None
+    return verdict, blockers, count_suggestions(text), len(text)
+
+
+def _median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    if not n:
+        return 0
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
+
+
+def collect(feature_dir):
+    """Walk history/ and group reviews by round directory -> {reviewer: (verdict, blockers, suggestions, nbytes)}.
+
+    Returns (rounds, unrecognized, dedup_warnings):
+      * unrecognized lists review-like files (relpath from history/) that do not match the
+        filename contract, so they were not counted in rounds.
+      * dedup_warnings lists human-readable strings, one per round+reviewer where more than one
+        contract file existed and the pick was not a no-op (see _pick_review below).
+    """
+    files_by_key = {}
+    unrecognized = []
+    hist = os.path.join(feature_dir, "history")
+    for dirpath, _dirnames, filenames in os.walk(hist):
+        for fn in sorted(filenames):
+            m = REVIEW_FILE_RE.match(fn)
+            if not m:
+                if LOOSE_REVIEW_RE.match(fn):
+                    unrecognized.append(os.path.relpath(os.path.join(dirpath, fn), hist))
+                continue
+            reviewer = m.group(1)
+            key = os.path.relpath(dirpath, hist)
+            parsed = parse_review(os.path.join(dirpath, fn))
+            files_by_key.setdefault((key, reviewer), []).append((fn, parsed))
+
+    rounds = {}
+    dedup_warnings = []
+    for (key, reviewer), entries in sorted(files_by_key.items()):
+        chosen, warning = _pick_review(key, reviewer, entries)
+        rounds.setdefault(key, {})[reviewer] = chosen[1]
+        if warning:
+            dedup_warnings.append(warning)
+    return rounds, unrecognized, dedup_warnings
+
+
+def _pick_review(key, reviewer, entries):
+    """Pick one (fn, parsed) entry per round+reviewer out of possibly several contract-matching
+    filename variants (review_<x>.md, review_<x>_raw.md, review_<x>-raw.md, ...).
+
+    Contract (see the PROJ-57 case in the module docstring): dedup must be DETERMINISTIC, never a
+    function of os.walk's filesystem-dependent listing order, and never SILENT about a real
+    conflict. Rule:
+      1. The exact filename `review_<x>.md` always wins over any variant, if it is itself
+         parseable — that name is the canonical slot; a variant is a raw/backup copy.
+      2. If the exact file is missing or unparseable (empty/unreadable), fall back to the first
+         parseable variant (sorted by filename, for determinism), else the exact file itself
+         (e.g. legitimately empty), else the first entry.
+      3. Whenever the exact file is chosen AND some other, also-parseable variant disagrees on
+         verdict, that is a real conflict (e.g. a clean `review_c.md` alongside a
+         `review_c-raw.md` carrying real blockers) — return a warning naming both files and
+         which one was counted, instead of silently dropping the other's verdict.
+    """
+    entries = sorted(entries, key=lambda e: e[0])  # deterministic tie-break: filename order
+    exact_name = "review_%s.md" % reviewer
+
+    def parseable(e):
+        return e[1][0] not in (None, "EMPTY")
+
+    exact = next((e for e in entries if e[0] == exact_name), None)
+
+    if exact and parseable(exact):
+        chosen = exact
+        conflicts = [e for e in entries
+                     if e is not exact and parseable(e) and e[1][0] != exact[1][0]]
+        if conflicts:
+            other = conflicts[0]
+            warning = ("round %s: reviewer %s has conflicting parseable reviews %s (%s) and %s (%s)"
+                       " — counting %s (exact filename wins)."
+                       % (key, reviewer.upper(), exact[0], exact[1][0], other[0], other[1][0], exact[0]))
+        else:
+            warning = None
+        return chosen, warning
+
+    parseable_entries = [e for e in entries if parseable(e)]
+    if parseable_entries:
+        chosen = parseable_entries[0]
+    elif exact is not None:
+        chosen = exact
+    else:
+        chosen = entries[0]
+    return chosen, None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--feature-dir", required=True)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--min-reviews", type=int, default=3,
+                    help="reviews needed before a zero-blocker reviewer can be flagged (default 3)")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 5 if any reviewer is flagged or any review-like file is unrecognized")
+    args = ap.parse_args()
+
+    fd = os.path.abspath(args.feature_dir)
+    if not os.path.isdir(os.path.join(fd, "history")):
+        sys.stderr.write("reviewer-stats: no history/ under %s\n" % fd)
+        return 2
+
+    rounds, unrecognized, dedup_warnings = collect(fd)
+    if not rounds:
+        # Even with zero countable rounds, unrecognized review-like files are still evidence
+        # the numbers here (all zero) may be wrong — say so instead of swallowing it alongside
+        # the "no reviews found" exit.
+        for rel in sorted(unrecognized):
+            sys.stderr.write("WARNING: unrecognized review-like file (not counted): history/%s\n" % rel)
+            sys.stderr.write("         Expected contract: review_<a|b|c>.md (variant suffix after '_' or '-')."
+                              " Uncounted reviews make every number above suspect.\n")
+        sys.stderr.write("reviewer-stats: no reviews found under %s/history\n" % fd)
+        return 5 if (unrecognized and args.strict) else 2
+
+    stats = {}
+    for key, byrev in rounds.items():
+        for rev, (verdict, blockers, suggestions, nbytes) in byrev.items():
+            s = stats.setdefault(rev, {"reviews": 0, "approvals": 0, "blockers_total": 0,
+                                       "suggestions_total": 0, "unparseable": 0, "divergences": []})
+            s["reviews"] += 1
+            if verdict in (None, "EMPTY"):
+                s["unparseable"] += 1
+                continue
+            s.setdefault("sizes", []).append((key, verdict, nbytes))
+            if verdict == "APPROVED":
+                s["approvals"] += 1
+            s["blockers_total"] += blockers or 0
+            s["suggestions_total"] += suggestions
+            # Divergence: this reviewer approved while another blocked the same artifact.
+            if verdict == "APPROVED" and not blockers:
+                for other, (overdict, oblockers, _osugg, _onb) in byrev.items():
+                    if other != rev and overdict not in (None, "EMPTY") \
+                            and overdict != "APPROVED" and (oblockers or 0) > 0:
+                        s["divergences"].append({"round": key, "other": other,
+                                                 "other_blockers": oblockers})
+
+    flagged = []
+    for rev, s in stats.items():
+        zero_gate = bool(s["reviews"] >= args.min_reviews
+                         and s["blockers_total"] == 0
+                         and s["divergences"])
+        s["flag"] = ("non_informative" if s["suggestions_total"] == 0 else "non_gating") \
+                    if zero_gate else None
+        s["non_informative"] = s["flag"] == "non_informative"   # kept for compatibility
+        if s["flag"]:
+            flagged.append(rev)
+
+    for rev, s in stats.items():
+        sizes = s.pop("sizes", [])
+        s["median_bytes"] = _median([nb for (_k, _v, nb) in sizes])
+        s["never_approves"] = bool(s["reviews"] >= 4 and s["approvals"] == 0
+                                   and s["reviews"] > s["unparseable"])
+        s["thin_approvals"] = sorted(k for (k, v, nb) in sizes
+                                     if len(sizes) >= 3 and v == "APPROVED"
+                                     and nb < 0.3 * s["median_bytes"])
+
+    total_files = sum(len(byrev) for byrev in rounds.values())
+
+    if args.json:
+        print(json.dumps({"feature_dir": fd, "reviewers": stats,
+                          "coverage": {"files": total_files, "rounds": len(rounds)},
+                          "unrecognized": sorted(unrecognized),
+                          "dedup_conflicts": dedup_warnings}, indent=2, sort_keys=True))
+    else:
+        print("reviewer  reviews  approvals  blockers  suggestions  divergences")
+        print("--------  -------  ---------  --------  -----------  -----------")
+        for rev in sorted(stats):
+            s = stats[rev]
+            tag = {"non_informative": "  <-- NON-INFORMATIVE", "non_gating": "  <-- NON-GATING"}.get(s["flag"], "")
+            print("%-8s  %7d  %9d  %8d  %11d  %11d%s" % (
+                rev.upper(), s["reviews"], s["approvals"], s["blockers_total"],
+                s["suggestions_total"], len(s["divergences"]), tag))
+
+        print("coverage: %d review files across %d rounds" % (total_files, len(rounds)))
+        stage_union = {}
+        for key, byrev in rounds.items():
+            stage_union.setdefault(key.split(os.sep)[0], set()).update(byrev)
+        for key in sorted(rounds):
+            missing = stage_union[key.split(os.sep)[0]] - set(rounds[key])
+            for rev in sorted(missing):
+                print("NOTE: %s has no review from %s — gap in the record, or a single-reviewer round?"
+                      % (key, rev.upper()))
+        for rel in sorted(unrecognized):
+            print("WARNING: unrecognized review-like file (not counted): history/%s" % rel)
+            print("         Expected contract: review_<a|b|c>.md (variant suffix after '_' or '-')."
+                  " Uncounted reviews make every number above suspect.")
+        for w in dedup_warnings:
+            print("WARNING: %s" % w)
+
+        for rev in sorted(flagged):
+            s = stats[rev]
+            print()
+            if s["flag"] == "non_informative":
+                print("WARNING: reviewer %s raised 0 blockers and 0 suggestions across %d reviews and"
+                      % (rev.upper(), s["reviews"]))
+                print("         approved %d artifact(s) another reviewer blocked. That is a rubber stamp —"
+                      % len(s["divergences"]))
+                print("         it is not adding information. Replace the model (and check the preset can")
+                print("         actually read files: probe-preset-capabilities.sh).")
+            else:
+                print("NOTE: reviewer %s raised 0 blockers across %d reviews (approving %d artifact(s)"
+                      % (rev.upper(), s["reviews"], len(s["divergences"])))
+                print("      another reviewer blocked) but made %d real suggestion(s) — it VERIFIES but"
+                      % s["suggestions_total"])
+                print("      does not GATE. 'Both approved' is currently one gate, not two. Options:")
+                print("      accept it as a suggestions-generator, upgrade the model, or widen its")
+                print("      blocker definition. Do not treat its approvals as independent evidence.")
+            for d in s["divergences"][:5]:
+                print("         - %s: %s approved, %s raised %d blocker(s)"
+                      % (d["round"], rev.upper(), d["other"].upper(), d["other_blockers"]))
+        for rev in sorted(stats):
+            if stats[rev]["unparseable"]:
+                print()
+                print("NOTE: reviewer %s produced %d empty/unparseable review(s) — those are NOT approvals."
+                      % (rev.upper(), stats[rev]["unparseable"]))
+
+        for rev in sorted(stats):
+            s = stats[rev]
+            if s["never_approves"]:
+                print()
+                print("NOTE: reviewer %s NEVER-APPROVES — %d reviews, 0 approvals. A reviewer that never"
+                      % (rev.upper(), s["reviews"]))
+                print("      approves is as uninformative as one that always does; check whether its bar")
+                print("      is calibrated or it is re-litigating settled findings.")
+            if s["thin_approvals"]:
+                print()
+                print("NOTE: reviewer %s THIN-APPROVAL — approval(s) far below its own median review size"
+                      % rev.upper())
+                print("      (median %d bytes): %s" % (s["median_bytes"], ", ".join(s["thin_approvals"])))
+                print("      A 145-byte 'None found' after 800-byte finding-bearing reviews is a signal,")
+                print("      not a verdict; weigh it as non-objection, not verification.")
+
+    return 5 if ((flagged or unrecognized) and args.strict) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Consumer (e.g. `| grep -q`) closed the pipe after matching — it got what it needed.
+        # Point stdout at devnull so the interpreter's exit flush doesn't raise again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

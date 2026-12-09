@@ -1,0 +1,21 @@
+{
+  "feature": "bulk-invite",
+  "suite": "prd",
+  "stage": "plan",
+  "agent_a_cmd": "",
+  "agent_b_cmd": "",
+  "agent_c_cmd": "",
+  "project_dir": "",
+  "repos": [
+    {"label": "backend", "path": "../api", "base_ref": ""},
+    {"label": "frontend", "path": "../web", "base_ref": ""}
+  ],
+  "project_rules_dir": "",
+  "git_base_ref": "",
+  "max_rounds": null,
+  "commit_mode": "",
+  "feature_branch": "",
+  "jira": {"epic_key": "PROJ-120"},
+  "confluence": {},
+  "stages": {}
+}

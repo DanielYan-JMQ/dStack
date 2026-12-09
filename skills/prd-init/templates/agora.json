@@ -1,0 +1,20 @@
+{
+  "feature": "{{FEATURE}}",
+  "suite": "prd",
+  "stage": "refine",
+  "agent_a_cmd": "",
+  "agent_b_cmd": "",
+  "agent_c_cmd": "",
+  "project_dir": "",
+  "repos": [],
+  "project_rules_dir": "",
+  "git_base_ref": "",
+  "max_rounds": null,
+  "commit_mode": "",
+  "feature_branch": "",
+  "jira": {},
+  "confluence": {},
+  "stages": {},
+  "_todo": "EMPTY = INHERIT. Every key above except feature/suite/stage resolves task -> project (docs/agora/agora.project.json) -> built-in default through `resolve-config` (on PATH from the plugin's bin/). Leave a key empty (\"\", [], {}, null) to inherit. Set it here ONLY to override this one feature. `jira` and `confluence` merge per sub-key, so this feature usually sets only {\"jira\": {\"epic_key\": \"PROJ-120\"}} while the project sets project_key and the Confluence space. See every effective value and its source: resolve-config --feature-dir docs/agora/{{FEATURE}} --explain --dispatch",
+  "_comment": "Keys: agent_a_cmd = author/implementer (MUST be a Claude preset); agent_b_cmd / agent_c_cmd = reviewers B and C. repos = the multi-repo working set [{\"label\":\"backend\",\"path\":\".\",\"base_ref\":\"\"},{\"label\":\"frontend\",\"path\":\"../web\",\"base_ref\":\"\"}] — repos[0] is the primary repo that holds docs/agora/. commit_mode = auto | ask | off (the step commit after both reviewers approve). feature_branch = branch name in every repo (empty = feature/<feature>). jira = {project_key, epic_key, cloud_id}; confluence = {space_key, parent_page_id}. stages = per-stage model overrides, e.g. {\"edd\": {\"agent_c_cmd\": \"claude-opus\"}}. stage tracks progress: refine -> stories -> edd -> plan -> implement -> verify -> done (verify-fix runs while stage is verify or done). suite is task-only and marks this feature as owned by the prd-* skills; never remove it."
+}

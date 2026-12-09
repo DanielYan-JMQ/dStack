@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""
+second-analysis — run one independent, read-only analysis of a task in the background, and collect it.
+
+`req-prep open` starts it for Standard and Large (docs/requirement-module-design.md section 4). It
+gives one model, through run-model.sh, the staged sources and the repo paths (never the lead's notes),
+and asks for an analysis in fixed sections. The lead reads the code meanwhile, then runs `wait`, and
+req-clarify compares the two.
+
+Files, all in <feature>/outputs/second/:
+  prompt.md      the prompt, from modules/requirement/prompts/second-analysis.md
+  run.pid        the process id of the background run
+  analysis.raw   what the model printed (analysis.raw.2 for the one retry)
+  analysis.err   its stderr
+  analysis.exit  the result line, written last: "<code> <reason>"
+  analysis.md    the cleaned, checked analysis (only when it is valid)
+
+Usage:
+  second-analysis start --feature-dir F --repo LABEL=PATH [--repo …] [--preset P] [--timeout S]
+                        [--ask TEXT] [--restart]
+      checks the inputs, writes prompt.md, starts `run` in the background, prints "STARTED …".
+      A run that is still active prints "ALREADY-RUNNING …"; a finished one prints "ALREADY-DONE …"
+      (both exit 0). The sources changed since that run (a new source came in), or --restart: the
+      old run is stopped, its files are removed, and a new run starts.
+      --ask: the one ask the user chose from a mixed input; the model analyses only that ask.
+  second-analysis run   (same arguments)     the same, in the foreground (start runs this)
+  second-analysis wait  --feature-dir F [--timeout S]   waits for the run (default 2700 s)
+  second-analysis status --feature-dir F     prints none | running | ok | failed (<reason>)
+  second-analysis stop  --feature-dir F      stops an active run; prints "STOPPED" or "NOT-RUNNING"
+
+The first --repo is the primary repo: the model runs from there. The other repos and the feature
+folder are passed with --add-dir when they are outside it. The default preset is `codex`, a model
+other than the lead's; run-model.sh moves to its fallback chain on a usage limit. RUN_MODEL names
+another run-model.sh (tests use it).
+
+The run tries once more when run-model.sh exits 6 (empty) or when the output is not valid. It does not
+retry exit 124 (timeout: a second try would double the wait) or exit 7 (usage limit). A wrong count on
+the ANALYSIS line is corrected, not refused. When run-model.sh fell back to another preset, `wait`
+names it ("answered by …"), because the second model may then be the same family as the lead.
+
+Exit: 0 ok (start: started, already running or already done; wait: valid analysis written; stop) ·
+2 usage or missing input · 4 the run failed or its output is not valid (wait) · 5 still running at the
+time limit (wait).
+"""
+import argparse
+import glob
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+TEMPLATE = os.path.join(ROOT, "modules", "requirement", "prompts", "second-analysis.md")
+SECTIONS = ["Goal", "Meanings", "Smallest change", "Files and callers", "Facts", "Risks", "Scope",
+            "Done when", "Questions"]
+LAST = re.compile(r"^ANALYSIS:\s*(\d+)\s+facts?\s*·\s*(\d+)\s+questions?\s*$")
+FILES = ("analysis.exit", "analysis.raw", "analysis.raw.2", "analysis.err", "analysis.md",
+         "prompt.md", "run.pid")
+FACT = re.compile(r"^- F-\d+ · ")
+QUESTION = re.compile(r"^- A-\d+ · .*\?.* · recommended: .+ · .+ · (blocking|not blocking)\b.*$")
+
+
+def die(msg, code=2):
+    sys.stderr.write("second-analysis: %s\n" % msg)
+    sys.exit(code)
+
+
+def out_dir(fd):
+    return os.path.join(fd, "outputs", "second")
+
+
+def parse_repos(items):
+    repos = []
+    for r in items:
+        if "=" not in r:
+            die("--repo must be LABEL=PATH, got %r" % r)
+        label, path = r.split("=", 1)
+        if not label.strip() or not os.path.isdir(path):
+            die("--repo %r: empty label or no such folder" % r)
+        repos.append((label.strip(), os.path.realpath(path)))
+    if not repos:
+        die("give at least one --repo LABEL=PATH")
+    return repos
+
+
+def sources(fd):
+    found = sorted(glob.glob(os.path.join(fd, "inputs", "source-*.md")))
+    return [os.path.realpath(f) for f in found if os.path.getsize(f) > 0]
+
+
+def check_inputs(a):
+    fd = os.path.realpath(a.feature_dir)
+    if not os.path.isdir(os.path.join(fd, "outputs")):
+        die("no outputs/ folder in %s" % fd)
+    src = sources(fd)
+    if not src:
+        die("no non-empty inputs/source-*.md in %s" % fd)
+    return fd, src, parse_repos(a.repo)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def read_pid(d):
+    try:
+        return int(open(os.path.join(d, "run.pid")).read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def ours(pid):
+    """True when pid is alive and is a second-analysis run (not a reused pid)."""
+    if not pid or not pid_alive(pid):
+        return False
+    try:
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: trust the pid
+    return "second-analysis" in cmd
+
+
+def stop_run(d):
+    pid = read_pid(d)
+    if not ours(pid):
+        return False
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return False
+    for _ in range(25):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.2)
+    return True
+
+
+def build_prompt(d, fd, src, repos, ask):
+    t = open(TEMPLATE, encoding="utf-8").read()
+    t = t.replace("{FEATURE}", fd)
+    t = t.replace("{ASK}", ask.strip() or "everything the sources ask")
+    t = t.replace("{SOURCES}", ", ".join(src))
+    t = t.replace("{REPOS}", ", ".join("%s=%s" % r for r in repos))
+    left = re.findall(r"\{[A-Z_]+\}", t)
+    if left:
+        die("the prompt template has an unfilled slot: %s" % left[0])
+    p = os.path.join(d, "prompt.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(t)
+    return p
+
+
+def clean(raw):
+    """Keep from '## Goal' to the ANALYSIS: line; drop fence-only lines."""
+    lines = raw.splitlines()
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == "## Goal")
+    except StopIteration:
+        return None, "no '## Goal' line"
+    end = None
+    for i in range(start, len(lines)):
+        if lines[i].startswith("ANALYSIS:"):
+            end = i
+            break
+    if end is None:
+        return None, "no 'ANALYSIS:' line"
+    kept = [l for l in lines[start:end + 1] if not re.match(r"^\s*```\w*\s*$", l)]
+    return "\n".join(kept).rstrip() + "\n", ""
+
+
+def fix_count(text):
+    """Rewrite the ANALYSIS line with the real counts."""
+    lines = text.rstrip("\n").splitlines()
+    facts = sum(1 for l in lines if FACT.match(l))
+    qs = sum(1 for l in lines if l.startswith("- A-"))
+    if lines and lines[-1].startswith("ANALYSIS:"):
+        lines[-1] = "ANALYSIS: %d facts · %d questions" % (facts, qs)
+    return "\n".join(lines) + "\n"
+
+
+def validate(text):
+    lines = text.splitlines()
+    heads = [l[3:].strip() for l in lines if l.startswith("## ")]
+    if heads != SECTIONS:
+        missing = [s for s in SECTIONS if s not in heads]
+        return "sections %s" % (("missing: " + ", ".join(missing)) if missing else "out of order: " + ", ".join(heads))
+    m = LAST.match(lines[-1].strip())
+    if not m:
+        return "the last line is not 'ANALYSIS: <n> facts · <q> questions'"
+    qs = [l for l in lines if l.startswith("- A-")]
+    bad = [l for l in qs if not QUESTION.match(l)]
+    if bad:
+        return "question line not in the A-n format: %s" % bad[0][:80]
+    return ""
+
+
+def finish(d, code, reason):
+    with open(os.path.join(d, "analysis.exit"), "w", encoding="utf-8") as fh:
+        fh.write("%d %s\n" % (code, reason))
+
+
+def do_run(a):
+    d = out_dir(os.path.realpath(a.feature_dir))
+    try:
+        return run_inner(a)
+    except SystemExit as e:
+        if e.code not in (0, None) and os.path.isdir(d):
+            finish(d, 4, "the run could not start (see analysis.err)")
+        raise
+    except Exception as e:  # noqa: BLE001 - any crash must leave a result for wait
+        if os.path.isdir(d):
+            finish(d, 4, "crashed: %s: %s" % (type(e).__name__, e))
+        return 1
+
+
+def run_inner(a):
+    fd, src, repos = check_inputs(a)
+    d = out_dir(fd)
+    os.makedirs(d, exist_ok=True)
+    prompt = os.path.join(d, "prompt.md")
+    if not os.path.isfile(prompt):
+        prompt = build_prompt(d, fd, src, repos, a.ask)
+    rm = os.environ.get("RUN_MODEL") or os.path.join(HERE, "run-model.sh")
+    primary = repos[0][1]
+    cmd = [rm, "--preset", a.preset, "--prompt-file", prompt, "--timeout", str(a.timeout)]
+    for path in [fd] + [r[1] for r in repos[1:]]:
+        if not (path + os.sep).startswith(primary + os.sep):
+            cmd += ["--add-dir", path]
+    reason = ""
+    for attempt in (1, 2):
+        raw_p = os.path.join(d, "analysis.raw" + ("" if attempt == 1 else ".2"))
+        with open(raw_p, "w", encoding="utf-8") as out, \
+                open(os.path.join(d, "analysis.err"), "a", encoding="utf-8") as err:
+            rc = subprocess.call(cmd, cwd=primary, stdout=out, stderr=err)
+        if rc == 7:
+            errtxt = open(os.path.join(d, "analysis.err"), encoding="utf-8", errors="replace").read()
+            m = re.search(r"LIMITED-UNTIL\s+(\S+)", errtxt)
+            finish(d, 7, "limited until %s" % (m.group(1) if m else "unknown"))
+            return 0
+        if rc == 124:
+            finish(d, 4, "run-model exit 124 (timeout after %d s)" % a.timeout)
+            return 0
+        if rc not in (0, 6):
+            finish(d, rc, "run-model exit %d" % rc)
+            return 0
+        if rc == 0:
+            text, why = clean(open(raw_p, encoding="utf-8", errors="replace").read())
+            if text is not None:
+                text = fix_count(text)
+                why = validate(text)
+                if not why:
+                    with open(os.path.join(d, "analysis.md"), "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                    finish(d, 0, "ok")
+                    return 0
+            reason = "output not valid: %s" % why
+        else:
+            reason = "run-model exit 6 (empty output)"
+    finish(d, 4, reason + " (after one retry)")
+    return 0
+
+
+def do_start(a):
+    fd, src, repos = check_inputs(a)
+    d = out_dir(fd)
+    os.makedirs(d, exist_ok=True)
+    old_prompt = os.path.join(d, "prompt.md")
+    same = os.path.isfile(old_prompt) and all(f in open(old_prompt, encoding="utf-8").read() for f in src)
+    if not a.restart and same:
+        pid = read_pid(d)
+        if ours(pid) and not os.path.isfile(os.path.join(d, "analysis.exit")):
+            print("ALREADY-RUNNING pid %d" % pid)
+            return 0
+        if os.path.isfile(os.path.join(d, "analysis.md")):
+            print("ALREADY-DONE %s" % os.path.join(d, "analysis.md"))
+            return 0
+    stop_run(d)
+    for f in FILES:
+        try:
+            os.remove(os.path.join(d, f))
+        except OSError:
+            pass
+    build_prompt(d, fd, src, repos, a.ask)
+    args = [sys.executable, os.path.realpath(__file__), "run", "--feature-dir", fd,
+            "--preset", a.preset, "--timeout", str(a.timeout), "--ask", a.ask]
+    for label, path in repos:
+        args += ["--repo", "%s=%s" % (label, path)]
+    with open(os.devnull, "w") as null, open(os.path.join(d, "analysis.err"), "a") as err:
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=null, stderr=err,
+                             start_new_session=True, close_fds=True)
+    with open(os.path.join(d, "run.pid"), "w") as fh:
+        fh.write("%d\n" % p.pid)
+    print("STARTED pid %d · preset %s · %s" % (p.pid, a.preset, os.path.join(d, "analysis.md")))
+    return 0
+
+
+def result(d):
+    """None while running; (code, reason) when done; ('none', '') when never started."""
+    ex = os.path.join(d, "analysis.exit")
+    if os.path.isfile(ex):
+        line = open(ex, encoding="utf-8").read().strip()
+        code, _, reason = line.partition(" ")
+        try:
+            return int(code), reason
+        except ValueError:
+            return 4, "unreadable analysis.exit: %r" % line
+    pid = read_pid(d)
+    if not pid:
+        return "none", ""
+    if ours(pid):
+        try:
+            # a finished child that nobody reaped still answers kill(0); reap it if it is ours
+            done, _ = os.waitpid(pid, os.WNOHANG)
+            if done == 0:
+                return None
+        except ChildProcessError:
+            return None
+        return result(d) if os.path.isfile(ex) else (4, "the run ended without a result")
+    time.sleep(0.2)  # the run may be writing analysis.exit right now
+    return result(d) if os.path.isfile(ex) else (4, "the run ended without a result")
+
+
+def answered_by(d):
+    try:
+        err = open(os.path.join(d, "analysis.err"), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+    m = re.findall(r"ANSWERED-BY[:\s]+(\S+)", err)
+    degraded = "INDEPENDENCE degraded" in err
+    if m or degraded:
+        return " · answered by %s%s" % (m[-1] if m else "a fallback preset",
+                                         " (independence degraded)" if degraded else "")
+    return ""
+
+
+def summary(d):
+    text = open(os.path.join(d, "analysis.md"), encoding="utf-8").read()
+    m = LAST.match(text.splitlines()[-1].strip())
+    return "ANALYSIS: ok · %s facts · %s questions · %s%s" % (
+        m.group(1), m.group(2), os.path.join(d, "analysis.md"), answered_by(d))
+
+
+def do_wait(a):
+    d = out_dir(os.path.realpath(a.feature_dir))
+    end = time.time() + a.timeout
+    while True:
+        r = result(d)
+        if r is not None:
+            break
+        if time.time() >= end:
+            print("ANALYSIS: running · still running after %d s" % a.timeout)
+            return 5
+        time.sleep(2)
+    code, reason = r
+    if code == "none":
+        print("ANALYSIS: failed (never started: no run.pid)")
+        return 4
+    if code == 0 and os.path.isfile(os.path.join(d, "analysis.md")):
+        print(summary(d))
+        return 0
+    print("ANALYSIS: failed (%s)" % reason)
+    return 4
+
+
+def do_stop(a):
+    d = out_dir(os.path.realpath(a.feature_dir))
+    if stop_run(d):
+        if not os.path.isfile(os.path.join(d, "analysis.exit")):
+            finish(d, 4, "stopped")
+        print("STOPPED")
+    else:
+        print("NOT-RUNNING")
+    return 0
+
+
+def do_status(a):
+    d = out_dir(os.path.realpath(a.feature_dir))
+    r = result(d)
+    if r is None:
+        print("running")
+    elif r[0] == "none":
+        print("none")
+    elif r[0] == 0:
+        print("ok")
+    else:
+        print("failed (%s)" % r[1])
+    return 0
+
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    ap = argparse.ArgumentParser(description="One independent analysis of a task, in the background.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("start", "run"):
+        p = sub.add_parser(name)
+        p.add_argument("--feature-dir", required=True)
+        p.add_argument("--repo", action="append", default=[])
+        p.add_argument("--preset", default="codex")
+        p.add_argument("--timeout", type=int, default=1200)
+        p.add_argument("--ask", default="")
+        p.add_argument("--restart", action="store_true")
+    for name in ("wait", "status", "stop"):
+        p = sub.add_parser(name)
+        p.add_argument("--feature-dir", required=True)
+        if name == "wait":
+            p.add_argument("--timeout", type=int, default=2700)
+    a = ap.parse_args()
+    return {"start": do_start, "run": do_run, "wait": do_wait, "status": do_status,
+            "stop": do_stop}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

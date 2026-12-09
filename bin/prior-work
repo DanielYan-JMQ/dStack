@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""
+prior-work — list earlier work on a ticket key or a few words, so the intake can ask "is this
+already built?" before anyone writes a spec.
+
+It looks in four places and prints what it finds. It judges nothing: code-answer (mode
+already-built) decides from this list and the code.
+
+  1. commits on any branch whose message names the key or the words (git log --all)
+  2. pull requests in any state that name them (gh pr list --state all --search), when gh works
+  3. feature folders in docs/agora/ named after the key (proj-1-… matches PROJ-1, not PROJ-10)
+  4. the status field of the ORIGIN line of each staged source (`ORIGIN: … · status: Done · …`)
+
+Matching:
+  --key    matched as a whole key: PROJ-1 does not match PROJ-10 or PROJ-123.
+  --words  matched as one fixed phrase in commit messages (no regex), and as gh's search words in
+           PRs (gh finds PRs that hold all the words, in any order).
+
+Each check reports `ok`, `partly run: …` or `not run: …`, so an empty list never hides a check that
+did not run. Each list stops at 20 entries and then says `truncated`.
+
+Usage:
+  prior-work [--key PROJ-123] [--words "invite expiry"] [--repo .] [--sources FILE ...]
+             [--exclude <slug>] [--json]
+
+Exit: 0 when the script ran, also when it found nothing · 2 usage (no --key and no --words, or
+--repo is not a folder).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+LIMIT = 20
+RAW_LIMIT = 200   # gh results read before the whole-key filter; reaching it marks prs as truncated
+
+
+def run(cmd, cwd):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:  # noqa: BLE001
+        return 1, "", str(e)
+
+
+def first(s, default):
+    return s.splitlines()[0] if s else default
+
+
+def key_regex(key):
+    return r"(^|[^A-Za-z0-9])%s([^0-9]|$)" % re.escape(key)
+
+
+def origin_status(path):
+    """The status field of the ORIGIN line, or None. Raises OSError/UnicodeDecodeError."""
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("ORIGIN:"):
+                for part in line[len("ORIGIN:"):].split("·"):
+                    k, _, v = part.partition(":")
+                    if k.strip().lower() == "status" and v.strip():
+                        return v.strip()
+                return None
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="List earlier work on a key or words.")
+    ap.add_argument("--key", default="")
+    ap.add_argument("--words", default="")
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--sources", nargs="*", default=[])
+    ap.add_argument("--exclude", default="", help="the feature's own folder name, not listed as prior work")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    if not a.key.strip() and not a.words.strip():
+        sys.stderr.write("prior-work: give --key or --words\n")
+        return 2
+    if not os.path.isdir(a.repo):
+        sys.stderr.write("prior-work: --repo %s is not a folder\n" % a.repo)
+        return 2
+    out = {"commits": [], "commit_check": "ok", "prs": [], "pr_check": "ok", "folders": [],
+           "ticket_status": [], "status_check": "ok", "truncated": []}
+
+    # 1. commits
+    searches = []
+    if a.key.strip():
+        searches.append(["-E", "--grep", key_regex(a.key.strip())])
+    if a.words.strip():
+        searches.append(["-F", "-i", "--grep", a.words.strip()])
+    failed = []
+    for s in searches:
+        rc, so, se = run(["git", "log", "--all", "--oneline", "-n", str(LIMIT + 1)] + s, a.repo)
+        if rc != 0:
+            failed.append(first(se, "git log failed"))
+            continue
+        for line in so.splitlines():
+            if line not in out["commits"]:
+                out["commits"].append(line)
+    if failed:
+        out["commit_check"] = ("not run: " if len(failed) == len(searches) else "partly run: ") + failed[0]
+    if len(out["commits"]) > LIMIT:
+        out["commits"] = out["commits"][:LIMIT]
+        out["truncated"].append("commits")
+
+    # 2. pull requests
+    if not shutil.which("gh"):
+        out["pr_check"] = "not run: gh not installed"
+    else:
+        terms = [t for t in (a.key.strip(), a.words.strip()) if t]
+        failed = []
+        for t in terms:
+            rc, so, se = run(["gh", "pr", "list", "--state", "all", "--search", t, "--limit", str(RAW_LIMIT),
+                              "--json", "number,title,state",
+                              "--jq", '.[] | "#\\(.number) \\(.state) \\(.title)"'], a.repo)
+            if rc != 0:
+                failed.append(first(se, "gh failed"))
+                continue
+            if len(so.splitlines()) >= RAW_LIMIT and "prs" not in out["truncated"]:
+                out["truncated"].append("prs")
+            for line in so.splitlines():
+                if a.key.strip() and t == a.key.strip() and not re.search(key_regex(t), line):
+                    continue
+                if line not in out["prs"]:
+                    out["prs"].append(line)
+        if failed:
+            out["pr_check"] = ("not run: " if len(failed) == len(terms) else "partly run: ") + failed[0]
+        if len(out["prs"]) > LIMIT:
+            out["prs"] = out["prs"][:LIMIT]
+            if "prs" not in out["truncated"]:
+                out["truncated"].append("prs")
+
+    # 3. feature folders
+    if a.key.strip():
+        agora = os.path.join(a.repo, "docs", "agora")
+        k = a.key.strip().lower()
+        if os.path.isdir(agora):
+            for d in sorted(os.listdir(agora)):
+                dl = d.lower()
+                if not os.path.isdir(os.path.join(agora, d)) or d == a.exclude:
+                    continue
+                if dl == k or (dl.startswith(k) and not dl[len(k)].isalnum()):
+                    out["folders"].append(d)
+
+    # 4. ticket status from the ORIGIN line
+    if not a.sources:
+        out["status_check"] = "not checked (no --sources)"
+    unread = []
+    for s in a.sources:
+        try:
+            st = origin_status(s)
+        except (OSError, UnicodeDecodeError) as e:
+            unread.append("%s (%s)" % (os.path.basename(s), e.__class__.__name__))
+            continue
+        if st:
+            out["ticket_status"].append("%s: %s" % (os.path.basename(s), st))
+    if unread:
+        out["status_check"] = "partly run: not readable: " + ", ".join(unread)
+
+    if a.json:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    def show(items, check):
+        text = "; ".join(items) or "none found"
+        return text if check == "ok" else "%s (%s)" % (text, check)
+    print("Commits: " + show(out["commits"], out["commit_check"]) + (" (truncated)" if "commits" in out["truncated"] else ""))
+    print("PRs: " + show(out["prs"], out["pr_check"]) + (" (truncated)" if "prs" in out["truncated"] else ""))
+    print("Folders: " + show(out["folders"], "ok"))
+    print("Ticket status: " + show(out["ticket_status"], out["status_check"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

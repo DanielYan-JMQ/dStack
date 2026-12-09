@@ -1,0 +1,19 @@
+{
+  "_comment": "External dependencies. bin/eureka-deps installs each one on first use into a per-device cache and never into this repo. Pin `ref` (a tag) and `commit` (the full SHA that tag must point at). Change a pin with `eureka-deps update <name> <tag>` and commit the result, so every device moves together.",
+  "packages": {
+    "archify": {
+      "source": "https://github.com/tt-a1i/archify.git",
+      "ref": "v3.3.4",
+      "commit": "0bca221f87be336615c56f1e93dcb16a038e5ec7",
+      "subdir": "archify",
+      "license": "Apache-2.0",
+      "check_updates_every": "7d"
+    }
+  },
+  "tools": {
+    "node": { "min": "18", "version_cmd": "node --version", "hint": "brew install node" },
+    "git": { "hint": "xcode-select --install" },
+    "codex": { "hint": "npm install -g @openai/codex, then codex login" },
+    "gh": { "hint": "brew install gh, then gh auth login" }
+  }
+}

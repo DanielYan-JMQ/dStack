@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""
+amend — record an amendment to an already-approved Agora artifact.
+
+The SDLC models a clean forward flow (requirements -> tech-design -> implement -> verify), but the
+normal case is that a later stage DISPROVES something an earlier, already-approved artifact asserted:
+the codebase scan shows an AC's premise is false, or upstream shipped something that needs a new
+story. Silently hand-editing an approved artifact destroys the record of what the reviewers actually
+approved; ignoring it ships a known-wrong spec. This does neither.
+
+An amendment is APPENDED to the artifact under `## Amendments`, and the superseded text is marked in
+place so a reader cannot miss it. The approved body is never rewritten.
+
+Two classes, with different rules:
+
+  correction    the artifact asserted something FACTUALLY WRONG about the codebase. The stage may
+                apply it and inform the user.
+  scope-change  the artifact's required BEHAVIOR changes (an AC, a new story, a scope boundary).
+                That is a product decision, not a technical one: it REQUIRES --approved-by, and the
+                command fails without it.
+
+Usage:
+  amend --artifact outputs/requirements_final.md --title "Story 3.1 AC3 premise is false" \\
+        --class correction --raised-by "tech-design round 3" \\
+        --supersedes "AC3: the intended URL wins" \\
+        --change "last_intended_url is written but never read; the redirect uses ..." \\
+        --evidence "app/Http/Controllers/Auth/LoginController.php:110" \\
+        --impact "tech_design_final.md Proposed Design; plan-4"
+
+  amend --artifact outputs/requirements_final.md --list
+
+Exit: 0 ok · 2 usage/missing file · 3 scope-change without --approved-by.
+"""
+import argparse
+import datetime
+import os
+import re
+import sys
+
+HEADING = "## Amendments"
+ENTRY_RE = re.compile(r"^### A(\d+)\b", re.M)
+
+
+def load(path):
+    if not os.path.isfile(path):
+        sys.stderr.write("amend: no such artifact: %s\n" % path)
+        sys.exit(2)
+    with open(path, errors="replace") as fh:
+        return fh.read()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--artifact", required=True)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--title")
+    ap.add_argument("--class", dest="klass", choices=("correction", "scope-change"))
+    ap.add_argument("--raised-by", help="the stage/plan that discovered it, e.g. 'implement plan-2'")
+    ap.add_argument("--supersedes", help="verbatim text from the artifact this replaces")
+    ap.add_argument("--change", help="what is true instead / what the artifact should now say")
+    ap.add_argument("--evidence", help="file:line proving it (required for a correction)")
+    ap.add_argument("--impact", help="downstream artifacts now stale because of this")
+    ap.add_argument("--approved-by", help="who signed off — REQUIRED for --class scope-change")
+    ap.add_argument("--date", default=datetime.date.today().isoformat())
+    args = ap.parse_args()
+
+    text = load(args.artifact)
+
+    if args.list:
+        body = text.split(HEADING, 1)
+        if len(body) == 1:
+            print("no amendments on %s" % args.artifact)
+        else:
+            print(HEADING + body[1].rstrip())
+        return 0
+
+    missing = [f for f in ("title", "klass", "raised_by", "change")
+               if not getattr(args, f)]
+    if missing:
+        sys.stderr.write("amend: missing required option(s): %s\n"
+                         % ", ".join("--" + m.replace("klass", "class").replace("_", "-")
+                                     for m in missing))
+        return 2
+
+    # A behaviour change is a product decision. Refuse to record it as if it were settled.
+    if args.klass == "scope-change" and not args.approved_by:
+        sys.stderr.write(
+            "amend: --class scope-change changes required behaviour, which is the product owner's\n"
+            "       decision, not the stage's. Get sign-off and pass --approved-by \"<who>\".\n"
+            "       (If the artifact merely asserted a false fact about the code, use\n"
+            "        --class correction instead.)\n")
+        return 3
+
+    if args.klass == "correction" and not args.evidence:
+        sys.stderr.write("amend: --class correction requires --evidence (the file:line that "
+                         "disproves the original claim)\n")
+        return 2
+
+    n = max((int(m) for m in ENTRY_RE.findall(text)), default=0) + 1
+    tag = "A%d" % n
+
+    # Mark the superseded text in place, so nobody reads the approved body as still-current.
+    marker = "\n> **[Superseded by Amendment %s — see `%s`]**\n" % (tag, HEADING)
+    # Split on the heading at a line start only: the in-place marker text quotes the heading
+    # inline, and a plain find would cut the body at the first marker instead of the section.
+    body, _, existing = text.partition("\n" + HEADING + "\n")
+    warn = None
+    if args.supersedes:
+        idx = body.find(args.supersedes)
+        if idx == -1:
+            warn = ("--supersedes text was not found verbatim in the artifact; recording the "
+                    "amendment without an in-place marker")
+        else:
+            end = body.find("\n", idx + len(args.supersedes))
+            end = len(body) if end == -1 else end + 1
+            body = body[:end] + marker + body[end:]
+
+    status = "applied" if args.klass == "correction" else "approved by %s" % args.approved_by
+    entry = ["", "### %s — %s" % (tag, args.title), "",
+             "- **Class:** %s" % args.klass,
+             "- **Date:** %s" % args.date,
+             "- **Raised by:** %s" % args.raised_by,
+             "- **Status:** %s" % status]
+    if args.supersedes:
+        entry.append("- **Supersedes:** %s" % args.supersedes.replace("\n", " ").strip())
+    entry.append("- **Change:** %s" % args.change.replace("\n", " ").strip())
+    if args.evidence:
+        entry.append("- **Evidence:** %s" % args.evidence)
+    entry.append("- **Downstream impact:** %s" % (args.impact or "none identified"))
+    entry.append("")
+
+    if existing:
+        out = body + "\n" + HEADING + "\n" + existing.rstrip("\n") + "\n" + "\n".join(entry)
+    else:
+        out = body.rstrip("\n") + "\n\n" + HEADING + "\n" + "\n".join(entry)
+
+    with open(args.artifact, "w") as fh:
+        fh.write(out if out.endswith("\n") else out + "\n")
+
+    print("recorded %s (%s) on %s" % (tag, args.klass, args.artifact))
+    if warn:
+        print("  warn: %s" % warn)
+    print()
+    print("Propagate — these are now potentially stale and the stage must say what it did about each:")
+    print("  - %s" % (args.impact or "(no --impact given: state explicitly that nothing downstream is affected)"))
+    if args.klass == "scope-change":
+        print("  - a scope change may need a NEW plan or a revised story; re-run the affected stage "
+              "rather than patching a plan by hand.")
+    print("  - tell the user the artifact they approved has changed, and how.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

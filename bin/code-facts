@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""
+code-facts — number and check the typed CF-N lines in a feature's outputs/code_facts.md.
+
+The line format and every check live in modules/codebase/scripts/facts.py, which route-signals uses
+too, so the two never disagree about a line.
+
+Usage:
+  code-facts --feature-dir D next     prints the next free number (CF-1 for a new or empty file).
+                                      Every list item that starts with a fact id counts, typed or not
+  code-facts --feature-dir D check    checks every fact line; prints one line per problem
+
+check fails on: a fact line without the typed shape; a number used twice; a proof level other than
+L2, L3 or L4; an L3 fact with no '→' chain; an L4 fact that does not point to its probe output or
+name its Q-N; an unknown surface; a path with no line; an empty fact text; a repo label that is not
+in a 'Repos' header line; 'replaces CF-M' that names no earlier fact; consumers without a
+'(caller: CF-M)' fact in a consumer repo.
+
+Exit: 0 ok · 2 usage, or no file (check) · 3 check found problems.
+"""
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                                "modules", "codebase", "scripts"))
+import facts as F  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Number and check CF-N fact lines.")
+    ap.add_argument("--feature-dir", required=True)
+    ap.add_argument("cmd", choices=("next", "check"))
+    a = ap.parse_args()
+    p = os.path.join(a.feature_dir, "outputs", "code_facts.md")
+    if not os.path.isfile(p):
+        if a.cmd == "next":
+            print("CF-1")
+            return 0
+        sys.stderr.write("code-facts: no %s\n" % p)
+        return 2
+    try:
+        labels, facts = F.read(p)
+    except (OSError, UnicodeDecodeError) as e:
+        sys.stderr.write("code-facts: cannot read %s: %s\n" % (p, e))
+        return 2
+    if a.cmd == "next":
+        print("CF-%d" % (max([f["num"] for f in facts], default=0) + 1))
+        return 0
+    bad = F.check(labels, facts)
+    for b in bad:
+        print("PROBLEM: " + b)
+    print("CODE-FACTS: %d facts · %s" % (len(facts), "OK" if not bad else "FAIL (exit 3)"))
+    return 3 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

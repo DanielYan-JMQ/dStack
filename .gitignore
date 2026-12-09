@@ -1,0 +1,9 @@
+.DS_Store
+*.log
+docs/temp/
+docs/superpowers/
+.superpowers/
+docs/brainstorm/
+*.bak-*
+.env
+.idea/

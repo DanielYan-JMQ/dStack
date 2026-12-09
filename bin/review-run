@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""review-run: start 1 to 3 reviewers of one review round at the same time, wait, and keep a status.
+
+Script of the review module (modules/review/README.md). The small skill review-round calls it; it has
+no judgment. Each reviewer is a CLI worker started through bin/run-model.sh.
+
+  review-run --round-dir DIR --reviewer B=codex [--reviewer C=fable] [--reviewer D=opus]
+             [--tail ledger|gaps] [--add-dir DIR]... [--cwd DIR] [--timeout SECONDS] [--background]
+  review-run --round-dir DIR --wait [--max SECONDS]
+  review-run --round-dir DIR --merge-gaps OUT     join the builder readers' gaps_<l>.md into OUT
+  review-run --round-dir DIR --rerun --reviewer B=codex [...]   run one reviewer of a finished round
+                                                                again; its entry in status.json is replaced
+
+Inputs, in DIR: brief_<letter>.md, one prompt per reviewer (review-round fills it with `brief`).
+A reviewer is `<letter>=<name>`: a name from modules/review/reviewers.json (`preset` or, for tests,
+`cmd`), or a preset name from presets.json.
+
+Outputs, in DIR:
+  review_<l>_raw.md   the reviewer's whole output       review_<l>.err   its stderr (tail kept)
+  review_<l>.md       ledger tail: the raw output without code fences
+  gaps_<l>.md         gaps tail: the lines from `### Coverage` to the `GAPS:` line
+  status.json         one entry per reviewer (below); written last, so its presence means "done"
+  run.json            --background only: the pid and the start time
+
+Status per reviewer (one retry for no verdict, invalid verdict and failed; none for the others):
+  ok · no verdict (the tail is missing) · invalid verdict (approves while listing a P0/P1/blocker, or a
+  GAPS count that does not match) · timeout (exit 124) · failed (other exit, or empty output)
+  · limited (until <time>) (exit 7, LIMITED-UNTIL on stderr) · stopped (SIGTERM)
+
+Exit: 0 every reviewer ok · 1 at least one is not ok · 2 usage · 4 (--wait) still running.
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RUN_MODEL = os.environ.get("EUREKA_RUN_MODEL") or os.path.join(ROOT, "bin", "run-model.sh")  # tests swap it
+RETRY = {"no verdict", "invalid verdict", "failed"}   # a timeout is not retried: the same prompt with the same limit rarely helps
+FINDING_RE = re.compile(r"^\s*[-*]\s*\**\[[A-Z]-\d+\]\**\s*\[\s*(P0|P1|blocker)\s*\](.*)$", re.I | re.M)
+LOW_PROOF_RE = re.compile(r"Proof:\**\s*L[12](?!\d|-L)", re.I)
+
+
+def gating_listed(text):
+    """A P0, or a P1/blocker not marked Proof L1/L2: the findings the ledger would gate on."""
+    return any(m.group(1).upper() == "P0" or not LOW_PROOF_RE.search(m.group(2))
+               for m in FINDING_RE.finditer(text))
+GAP_LINE_RE = re.compile(r"^- G-\d+ · .+ · .+ · .+\? · .+$")
+
+
+def die(msg, code=2):
+    print("review-run: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def reviewers_file():
+    return (os.environ.get("EUREKA_REVIEWERS") or os.environ.get("EUREKA_DOC_REVIEWERS")
+            or os.path.join(ROOT, "modules", "review", "reviewers.json"))
+
+
+def resolve(name):
+    """name -> (entry dict with preset or cmd, is_claude)."""
+    try:
+        known = json.load(open(reviewers_file(), encoding="utf-8")).get("reviewers", {})
+    except (OSError, ValueError) as e:
+        die("cannot read %s: %s" % (reviewers_file(), e))
+    presets = {}
+    try:
+        data = json.load(open(os.path.join(ROOT, "presets.json"), encoding="utf-8"))
+        presets = data.get("presets", data)
+    except (OSError, ValueError):
+        pass
+    if name in known:
+        entry = known[name]
+    elif name in presets:
+        entry = {"preset": name}
+    else:
+        die("unknown reviewer %r: not in %s and not a preset" % (name, reviewers_file()))
+    if "cmd" in entry:
+        return entry, bool(entry.get("claude"))
+    p = presets.get(entry["preset"], {})
+    return entry, bool(p.get("claude")) if isinstance(p, dict) else False
+
+
+def judge(text, rc, err, tail):
+    """status, verdict, counts for one finished run."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+    counts = {s: len(re.findall(r"\[" + s + r"\]", text)) for s in ("P0", "P1", "P2", "P3", "question")}
+    if rc == 7:
+        m = re.search(r"LIMITED-UNTIL\s+(\S+)", err or "")
+        return "limited (until %s)" % (m.group(1) if m else "unknown"), None, counts
+    if rc == 124:
+        return "timeout", None, counts
+    if rc or not lines:
+        return "failed", None, counts
+    if tail == "gaps":
+        m = re.fullmatch(r"[*_`]*GAPS:\s*(\d+)\W*", lines[-1])
+        if not m:
+            return "no verdict", None, counts
+        n = int(m.group(1))
+        qs = [ln for ln in lines if GAP_LINE_RE.match(ln)]
+        if len(qs) != n or "### Coverage" not in text:
+            return "invalid verdict", "GAPS: %d" % n, counts
+        return "ok", "GAPS: %d" % n, counts
+    verdict = blockers = None
+    for ln in lines[-6:]:
+        mv = re.fullmatch(r"[*_`]*VERDICT:\s*(.+?)[*_`]*", ln)
+        mb = re.match(r"[*_`]*BLOCKERS:\s*(\d+)", ln)
+        if mv:
+            verdict = mv.group(1).strip()
+        if mb:
+            blockers = int(mb.group(1))
+    if verdict is None or blockers is None:
+        return "no verdict", verdict, counts
+    approves = re.match(r"(PASS|APPROVE|APPROVED)\b", verdict, re.I)
+    if approves and gating_listed(text):
+        return "invalid verdict", verdict, counts
+    return "ok", verdict, counts
+
+
+def start(letter, entry, claude, args, try_no):
+    rd = args.round_dir
+    raw = os.path.join(rd, "review_%s_raw.md" % letter.lower())
+    err = os.path.join(rd, "review_%s.err" % letter.lower())
+    for f in (raw, err):
+        if os.path.exists(f):
+            n = 1
+            while os.path.exists("%s.try%d" % (f, n)):
+                n += 1
+            os.replace(f, "%s.try%d" % (f, n))
+    prompt = os.path.join(rd, "brief_%s.md" % letter)
+    if "cmd" in entry:
+        cmd = [RUN_MODEL, "--cmd", entry["cmd"]]
+    else:
+        cmd = [RUN_MODEL, "--preset", entry["preset"]]
+    cmd += ["--prompt-file", prompt, "--timeout", str(args.timeout)]
+    if "preset" in entry or claude:      # run-model.sh skips the folders for a read-only codex itself
+        for d in args.add_dir:
+            cmd += ["--add-dir", d]
+    cwd = args.cwd or os.path.join(rd, "work_%s" % letter.lower())
+    os.makedirs(cwd, exist_ok=True)
+    return subprocess.Popen(cmd, stdout=open(raw, "w"), stderr=open(err, "w"), cwd=cwd,
+                            start_new_session=True), raw, err
+
+
+# Lines the Claude CLI prints on stdout before the answer; they are not part of the review.
+CLI_NOISE_RE = re.compile(r"^Permission (allow|deny|ask) rule \(")
+
+
+def clean(letter, raw, tail, rd):
+    text = open(raw, encoding="utf-8", errors="replace").read()
+    text = "\n".join(ln for ln in text.splitlines() if not CLI_NOISE_RE.match(ln))
+    if tail == "gaps":
+        lines = text.splitlines()
+        try:
+            a = next(i for i, ln in enumerate(lines) if ln.strip() == "### Coverage")
+            b = next(i for i in range(len(lines) - 1, -1, -1)
+                     if re.fullmatch(r"[*_`]*GAPS:\s*\d+\W*", lines[i].strip()))
+            keep = [ln for ln in lines[a:b + 1] if not ln.strip().startswith("```")]
+            # write the count line bare ("**GAPS: 2**" -> "GAPS: 2"), as judge() read it
+            keep = [re.sub(r"^[*_`\s]*(GAPS:\s*\d+)\W*$", r"\1", ln) for ln in keep]
+        except StopIteration:
+            keep = []
+        out = os.path.join(rd, "gaps_%s.md" % letter.lower())
+    else:
+        keep = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+        # ledger reads only a bare "VERDICT:" / "BLOCKERS:" line; drop bold or code marks around them
+        keep = [re.sub(r"^[*_`\s]*((?:VERDICT|BLOCKERS):.*?)[*_`\s]*$", r"\1", ln) for ln in keep]
+        out = os.path.join(rd, "review_%s.md" % letter.lower())
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(keep) + ("\n" if keep else ""))
+    return out
+
+
+def trim_err(err):
+    if not os.path.exists(err) or os.path.getsize(err) == 0:
+        if os.path.exists(err):
+            os.remove(err)
+        return None, [], ""
+    full = open(err, encoding="utf-8", errors="replace").read()
+    lines = full.splitlines()
+    notes = [ln.strip() for ln in lines if "ANSWERED-BY" in ln or "INDEPENDENCE" in ln]
+    if len(lines) > 100:
+        with open(err, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(["[review-run: %d earlier stderr lines removed]" % (len(lines) - 100)]
+                               + notes + lines[-100:]) + "\n")
+    return err, notes, full
+
+
+def validate(args):
+    """Check everything before any reviewer starts (and before a background child is spawned)."""
+    specs = []
+    for r in args.reviewer:
+        if "=" not in r:
+            die("--reviewer needs <letter>=<name>: %r" % r)
+        letter, name = r.split("=", 1)
+        if letter not in ("B", "C", "D"):
+            die("reviewer letters are B, C and D (A is the author): %r" % letter)
+        specs.append((letter, name))
+    if not 1 <= len(specs) <= 3:
+        die("give 1 to 3 reviewers")
+    if len({l for l, _ in specs}) != len(specs) or len({n for _, n in specs}) != len(specs):
+        die("a letter or a reviewer is named twice")
+    resolved = {letter: (name,) + resolve(name) for letter, name in specs}
+    models = [e.get("preset") or e.get("cmd") for _, e, _ in resolved.values()]
+    if len(set(models)) != len(models):
+        die("two reviewers run the same model: %s" % models)
+    for letter, _ in specs:
+        if not os.path.isfile(os.path.join(args.round_dir, "brief_%s.md" % letter)):
+            die("missing prompt %s" % os.path.join(args.round_dir, "brief_%s.md" % letter))
+    for d in args.add_dir:
+        if not os.path.isdir(d):
+            die("--add-dir is not a folder: %s" % d)
+    return specs, resolved
+
+
+def finish(letter, resolved, p, raw, err, t0, try_no, args):
+    rc = p.returncode
+    name, entry, _claude = resolved[letter]
+    err_path, notes, err_text = trim_err(err)
+    text = open(raw, encoding="utf-8", errors="replace").read()
+    status, verdict, counts = judge(text, rc, err_text, args.tail)
+    return {"letter": letter, "reviewer": name, "preset": entry.get("preset", "cmd"),
+            "rc": rc, "status": status, "verdict": verdict, "counts": counts,
+            "seconds": round(time.time() - t0), "tries": try_no, "raw": raw,
+            "stderr": err_path, "notes": notes, "output": clean(letter, raw, args.tail, args.round_dir)}
+
+
+def run(args):
+    specs, resolved = validate(args)
+    running, results = {}, {}
+
+    def merged(entries):
+        if not args.rerun:
+            return entries
+        old = json.load(open(os.path.join(args.round_dir, "status.json.prev"), encoding="utf-8"))["reviewers"]
+        new = {e["letter"]: e for e in entries}
+        return [new.pop(e["letter"], e) for e in old] + list(new.values())
+
+    def stop_all(*_):
+        for letter, (p, *_r) in running.items():
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        # a reviewer that already ended keeps its result; only the running ones are "stopped"
+        entries = [results.get(l) or {"letter": l, "reviewer": n, "status": "stopped", "verdict": None,
+                                      "counts": {}, "tries": running.get(l, (0, 0, 0, 0, 0))[4]}
+                   for l, n in specs]
+        write_status(merged(entries))
+        sys.exit(1)
+
+    signal.signal(signal.SIGTERM, stop_all)
+    signal.signal(signal.SIGINT, stop_all)
+    for letter, _ in specs:
+        p, raw, err = start(letter, resolved[letter][1], resolved[letter][2], args, 1)
+        running[letter] = (p, raw, err, time.time(), 1)
+    while running:   # a retry starts as soon as its first try ends, not after the slowest reviewer
+        for letter, (p, raw, err, t0, try_no) in list(running.items()):
+            if p.poll() is None:
+                continue
+            del running[letter]
+            res = finish(letter, resolved, p, raw, err, t0, try_no, args)
+            if res["status"] in RETRY and try_no == 1:
+                p2, raw2, err2 = start(letter, resolved[letter][1], resolved[letter][2], args, 2)
+                running[letter] = (p2, raw2, err2, time.time(), 2)
+            else:
+                results[letter] = res
+        time.sleep(0.2)
+    return write_status(merged([results[l] for l, _ in specs]))
+
+
+def write_status(entries):
+    status = {"reviewers": entries, "all_ok": all(e["status"] == "ok" for e in entries),
+              "add_dirs": ARGS.add_dir, "tail": ARGS.tail}
+    tmp = os.path.join(ARGS.round_dir, "status.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(status, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, os.path.join(ARGS.round_dir, "status.json"))
+    print(json.dumps(status, ensure_ascii=False, indent=2))
+    return 0 if status["all_ok"] else 1
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:   # a finished child that nobody reaped is a zombie: not alive
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+        return bool(out.strip()) and not out.strip().startswith("Z")
+    except OSError:
+        return True
+
+
+def wait(args):
+    path = os.path.join(args.round_dir, "status.json")
+    run_json = os.path.join(args.round_dir, "run.json")
+    end = time.time() + args.max
+    while True:
+        if os.path.isfile(path):
+            data = json.load(open(path, encoding="utf-8"))
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0 if data["all_ok"] else 1
+        if os.path.isfile(run_json):
+            pid = json.load(open(run_json, encoding="utf-8")).get("pid")
+            if pid and not alive(pid) and not os.path.isfile(path):
+                log = os.path.join(args.round_dir, "run.log")
+                tail = open(log, encoding="utf-8", errors="replace").read().splitlines()[-20:] \
+                    if os.path.isfile(log) else []
+                print("review-run: the background run (pid %d) ended without a status:\n%s"
+                      % (pid, "\n".join(tail)), file=sys.stderr)
+                return 1
+        if time.time() >= end:
+            break
+        time.sleep(2)
+    print("review-run: still running (%s has no status.json yet)" % args.round_dir, file=sys.stderr)
+    return 4
+
+
+AREAS = ["Goal and scope", "Behavior", "Data", "Errors and edge cases", "Other systems", "Quality",
+         "Words", "Done"]
+MARK_RANK = {"Missing": 0, "Partial": 1, "Clear": 2}
+
+
+def merge_gaps(args):
+    """Join the builder readers' gaps_<l>.md into one gaps file (design 6.5)."""
+    files = sorted(f for f in os.listdir(args.round_dir) if re.fullmatch(r"gaps_[bcd]\.md", f))
+    if not files:
+        die("no gaps_<letter>.md in %s" % args.round_dir, 1)
+    marks, questions, seen = {}, [], set()
+    for f in files:
+        text = open(os.path.join(args.round_dir, f), encoding="utf-8").read()
+        if "### Coverage" not in text:
+            die("%s has no ### Coverage section: not a usable gaps list" % f, 1)
+        for ln in text.splitlines():
+            m = re.match(r"^- (.+?):\s*(Clear|Partial|Missing)\s*$", ln.strip())
+            if m and m.group(1) in AREAS:
+                a, v = m.group(1), m.group(2)
+                marks[a] = v if a not in marks or MARK_RANK[v] < MARK_RANK[marks[a]] else marks[a]
+                continue
+            if GAP_LINE_RE.match(ln.strip()):
+                parts = ln.strip()[2:].split(" · ")
+                key = re.sub(r"[^a-z0-9]+", " ", parts[3].lower()).strip()
+                if key in seen:
+                    continue
+                seen.add(key)
+                questions.append(parts[1:])
+    out = ["### Coverage"] + ["- %s: %s" % (a, marks.get(a, "Missing")) for a in AREAS] + ["### Questions"]
+    out += ["- G-%d · %s" % (i, " · ".join(q)) for i, q in enumerate(questions, 1)] or ["nothing important left"]
+    out.append("GAPS: %d" % len(questions))
+    with open(args.merge_gaps, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    print(json.dumps({"file": args.merge_gaps, "questions": len(questions), "coverage": marks,
+                      "from": files}, ensure_ascii=False))
+    return 0
+
+
+def main():
+    global ARGS
+    ap = argparse.ArgumentParser(prog="review-run", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--round-dir", required=True)
+    ap.add_argument("--reviewer", action="append", default=[])
+    ap.add_argument("--rerun", action="store_true",
+                    help="run the --reviewer(s) of a finished round again and replace their status entries")
+    ap.add_argument("--tail", choices=["ledger", "gaps"], default="ledger")
+    ap.add_argument("--add-dir", action="append", default=[])
+    ap.add_argument("--cwd")
+    ap.add_argument("--timeout", type=int, default=1500)
+    ap.add_argument("--background", action="store_true")
+    ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--wait", action="store_true")
+    ap.add_argument("--max", type=int, default=540)
+    ap.add_argument("--merge-gaps", metavar="OUT")
+    ARGS = args = ap.parse_args()
+    args.round_dir = os.path.abspath(os.path.expanduser(args.round_dir))
+    args.add_dir = [os.path.abspath(os.path.expanduser(d)) for d in args.add_dir]
+    if args.cwd:
+        args.cwd = os.path.abspath(os.path.expanduser(args.cwd))
+    if args.wait:
+        sys.exit(wait(args))
+    if not os.path.isdir(args.round_dir):
+        die("round folder does not exist: %s" % args.round_dir)
+    if args.merge_gaps:
+        sys.exit(merge_gaps(args))
+    if not args.child:   # the parent checks and prepares; a background child only runs
+        validate(args)
+        done = os.path.exists(os.path.join(args.round_dir, "status.json"))
+        if done and not args.rerun:
+            die("this round already ran (status.json exists): use a new round folder, or --rerun")
+        if args.rerun and not done:
+            die("--rerun needs a finished round (no status.json yet)")
+        if args.rerun:   # run() reads the earlier entries back from status.json.prev
+            os.replace(os.path.join(args.round_dir, "status.json"),
+                       os.path.join(args.round_dir, "status.json.prev"))
+    if args.background:
+        argv = [a for a in sys.argv[1:] if a != "--background"] + ["--child"]
+        log = open(os.path.join(args.round_dir, "run.log"), "w")
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, stdout=log, stderr=log,
+                             start_new_session=True)
+        with open(os.path.join(args.round_dir, "run.json"), "w", encoding="utf-8") as fh:
+            json.dump({"pid": p.pid, "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                       "reviewers": args.reviewer, "tail": args.tail}, fh, indent=2)
+        print("started: %s (pid %d)" % (args.round_dir, p.pid))
+        sys.exit(0)
+    sys.exit(run(args))
+
+
+if __name__ == "__main__":
+    main()

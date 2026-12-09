@@ -1,0 +1,41 @@
+{
+  "_comment": "Hooks eureka-setup links into ~/.claude/hooks/ and registers in each Claude profile's settings.json.",
+  "hooks": [
+    {
+      "file": "notify-discord.sh",
+      "events": [
+        "Stop",
+        "Notification"
+      ],
+      "needs_env": [
+        "EUREKA_DISCORD_WEBHOOK_URL"
+      ]
+    },
+    {
+      "file": "progress-hook.sh",
+      "events": [
+        "PostToolUse",
+        "UserPromptSubmit",
+        "Stop",
+        "Notification"
+      ]
+    },
+    {
+      "file": "worker-rules-hook.sh",
+      "events": [
+        "SubagentStart"
+      ]
+    },
+    {
+      "file": "record-session-hook.sh",
+      "events": [
+        "Stop",
+        "SessionEnd",
+        "SessionStart"
+      ],
+      "needs_env": [
+        "EUREKA_RECORD_ROOT"
+      ]
+    }
+  ]
+}

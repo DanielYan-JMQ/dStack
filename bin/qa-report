@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Check a QA assignment report and its evidence paths."""
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+PROVEN = ("pass", "fail")
+STATUSES = (*PROVEN, "blocked", "not_run")
+
+
+def has_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_artifact(root, value):
+    if not has_text(value):
+        raise ValueError("evidence path must be a nonempty string")
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"evidence path must stay inside the assignment: {value}")
+    artifact = (root / path).resolve()
+    if not artifact.is_relative_to(root):
+        raise ValueError(f"evidence path escapes the assignment: {value}")
+    if not artifact.is_file() or artifact.stat().st_size == 0:
+        raise ValueError(f"evidence is missing or empty: {value}")
+
+
+def validate(path, required):
+    root = path.absolute().parent.resolve()
+    if path.is_symlink():
+        raise ValueError("report must be a file in the assignment directory")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError("report must be a JSON object")
+    for field in ("target", "charter"):
+        if not has_text(report.get(field)):
+            raise ValueError(f"report needs {field}")
+
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        raise ValueError("report needs at least one check")
+    counts = Counter()
+    seen = set()
+    for index, check in enumerate(checks, 1):
+        if not isinstance(check, dict) or not has_text(check.get("id")):
+            raise ValueError(f"check {index} needs an ID")
+        check_id = check["id"]
+        if check_id in seen:
+            raise ValueError(f"duplicate check ID: {check_id}")
+        seen.add(check_id)
+        status = check.get("status")
+        if status not in STATUSES:
+            raise ValueError(f"{check_id}: unknown status")
+        fields = ("expected", "action", "observed") if status in PROVEN else ("observed",)
+        for field in fields:
+            if not has_text(check.get(field)):
+                raise ValueError(f"{check_id}: {status} needs {field}")
+        evidence = check.get("evidence", [])
+        if not isinstance(evidence, list) or (status in PROVEN and not evidence):
+            raise ValueError(f"{check_id}: {status} needs an evidence list")
+        for item in evidence:
+            try:
+                check_artifact(root, item)
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ValueError(f"{check_id}: {error}") from error
+        counts[status] += 1
+
+    missing = sorted(set(required) - seen)
+    if missing:
+        raise ValueError(f"missing required checks: {', '.join(missing)}")
+    return counts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check", help="verify report shape, evidence paths and coverage")
+    check.add_argument("report", type=Path)
+    check.add_argument("--require", action="append", default=[], metavar="ID")
+    args = parser.parse_args()
+    try:
+        counts = validate(args.report, args.require)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Invalid QA report: {error}", file=sys.stderr)
+        return 1
+    print("QA report: " + ", ".join(f"{status} {counts[status]}" for status in STATUSES))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

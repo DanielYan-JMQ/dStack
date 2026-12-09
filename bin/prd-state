@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""
+prd-state — step and story progress for /eureka:prd-implement (one step per run).
+
+The plan is a DAG of steps (outputs/plan/step-N.md, parsed by the sibling `plan-graph --json`).
+This tool keeps the run state in outputs/progress.json and answers the questions the implement
+stage asks at the start and end of every run:
+
+  next           which step runs now? An IN-PROGRESS step comes first (a run was interrupted —
+                 resume it); otherwise the lowest-numbered READY step (status todo, every HARD
+                 dependency done). A `(contract-only)` dependency never blocks. Fix steps
+                 (step-fix-N.md) sort after the numbered steps.
+  start ST-N     mark in-progress. Refused (exit 3) while a hard dependency is not done, or when the
+                 step is stuck, unless --force.
+  done ST-N      mark done (it must be in-progress), record `--commit <repo>:<sha>` (repeatable),
+                 and print STORY READY for every story whose delivering steps are now all done and
+                 whose story check has not run yet.
+  stuck ST-N     the step did not converge; its dependants stay blocked. `start --force` retries it.
+  story-checked S-N --result met|gaps
+  status         the step table, the ready set, and per-story progress.
+
+A story S-N is "delivered by" every step whose **Delivers:** names S-N or any S-N.AC-M.
+
+Usage:
+  prd-state --feature-dir docs/agora/<feature> next [--all]
+  prd-state --feature-dir F start ST-3 [--force]
+  prd-state --feature-dir F done ST-3 --commit backend:1a2b3c4 [--commit frontend:5d6e7f8]
+  prd-state --feature-dir F stuck ST-3 --reason "no agreement after 5 rounds"
+  prd-state --feature-dir F story-checked S-1 --result met
+  prd-state --feature-dir F status [--json]
+
+Exit: 0 ok · 2 usage / no plan · 3 refused transition · 4 (next) nothing ready but work remains
+(blocked behind a stuck step) · 5 (next) every step is done.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+STORY_OF_RE = re.compile(r"^(S-\d+)(?:\.AC-\d+)?$")
+
+
+def now():
+    return datetime.datetime.now().replace(microsecond=0).isoformat()
+
+
+def step_key(sid):
+    return (1, int(sid.split("-")[1])) if sid.startswith("fix") else (0, int(sid))
+
+
+def label(sid):
+    return "ST-" + sid
+
+
+def parse_id(text):
+    m = re.fullmatch(r"(?:ST-)?([0-9]+|fix-[0-9]+)", text.strip(), re.I)
+    if not m:
+        sys.stderr.write("prd-state: not a step id: %r (use ST-3 or ST-fix-1)\n" % text)
+        sys.exit(2)
+    return m.group(1).lower()
+
+
+def load_steps(fd):
+    plan_dir = os.path.join(fd, "outputs", "plan")
+    pg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan-graph")
+    if not os.path.isdir(plan_dir):
+        return None
+    p = subprocess.run([sys.executable, pg, "--plans-dir", plan_dir, "--json"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    return json.loads(p.stdout).get("steps") or None
+
+
+def load_state(fd):
+    path = os.path.join(fd, "outputs", "progress.json")
+    if os.path.isfile(path):
+        with open(path) as fh:
+            st = json.load(fh)
+    else:
+        st = {}
+    st.setdefault("steps", {})
+    st.setdefault("stories", {})
+    return st
+
+
+def save_state(fd, st):
+    path = os.path.join(fd, "outputs", "progress.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def status_of(st, sid):
+    return st["steps"].get(sid, {}).get("status", "todo")
+
+
+def hard_deps(steps, sid):
+    return [d["id"] for d in steps[sid]["deps"] if d["kind"] == "hard"]
+
+
+def is_ready(steps, st, sid):
+    if status_of(st, sid) != "todo":
+        return False
+    return all(d in steps and status_of(st, d) == "done" for d in hard_deps(steps, sid))
+
+
+def story_map(steps):
+    m = {}
+    for sid, s in steps.items():
+        for tok in s["delivers"]:
+            k = STORY_OF_RE.match(tok)
+            if k:
+                m.setdefault(k.group(1), set()).add(sid)
+    return m
+
+
+def blockers(steps, st):
+    """Stuck steps that todo work waits on (transitively)."""
+    stuck = {s for s in steps if status_of(st, s) == "stuck"}
+    found = set()
+    for sid in steps:
+        if status_of(st, sid) != "todo":
+            continue
+        seen, stack = set(), list(hard_deps(steps, sid))
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if x in stuck:
+                found.add(x)
+            if x in steps:
+                stack.extend(hard_deps(steps, x))
+    return sorted(found, key=step_key)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Step and story progress for prd-implement.")
+    ap.add_argument("--feature-dir", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pn = sub.add_parser("next"); pn.add_argument("--all", action="store_true")
+    ps = sub.add_parser("start"); ps.add_argument("step"); ps.add_argument("--force", action="store_true")
+    pd = sub.add_parser("done"); pd.add_argument("step"); pd.add_argument("--commit", action="append", default=[])
+    pd.add_argument("--force", action="store_true")
+    pk = sub.add_parser("stuck"); pk.add_argument("step"); pk.add_argument("--reason", required=True)
+    pc = sub.add_parser("story-checked"); pc.add_argument("story"); pc.add_argument("--result", required=True, choices=["met", "gaps"])
+    pt = sub.add_parser("status"); pt.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    fd = os.path.abspath(a.feature_dir)
+    if not os.path.isdir(fd):
+        sys.stderr.write("prd-state: no such feature dir: %s\n" % fd)
+        return 2
+    steps = load_steps(fd)
+    if not steps:
+        sys.stderr.write("prd-state: no step files in %s/outputs/plan\n" % fd)
+        return 2
+    st = load_state(fd)
+    order = sorted(steps, key=step_key)
+
+    if a.cmd == "next":
+        running = [s for s in order if status_of(st, s) == "in-progress"]
+        ready = [s for s in order if is_ready(steps, st, s)]
+        if a.all:
+            if ready:
+                print(" ".join(label(s) for s in ready))
+                return 0
+        elif running:
+            print(label(running[0]))
+            return 0
+        elif ready:
+            print(label(ready[0]))
+            return 0
+        if all(status_of(st, s) == "done" for s in order):
+            sys.stderr.write("prd-state: every step is done\n")
+            return 5
+        if running:
+            sys.stderr.write("prd-state: nothing new is ready; in progress: %s\n"
+                             % ", ".join(label(s) for s in running))
+            return 4
+        b = blockers(steps, st)
+        sys.stderr.write("prd-state: nothing is ready; remaining steps wait on stuck %s\n"
+                         % (", ".join(label(s) for s in b) or "steps (check dependencies)"))
+        return 4
+
+    if a.cmd == "start":
+        sid = parse_id(a.step)
+        if sid not in steps:
+            sys.stderr.write("prd-state: %s does not exist\n" % label(sid)); return 2
+        cur = status_of(st, sid)
+        if cur == "in-progress":
+            print("%s already in progress" % label(sid)); return 0
+        if cur == "done" and not a.force:
+            sys.stderr.write("prd-state: %s is already done (use --force to re-open it)\n" % label(sid)); return 3
+        if cur == "stuck" and not a.force:
+            sys.stderr.write("prd-state: %s is stuck (%s); use --force to retry it\n"
+                             % (label(sid), st["steps"][sid].get("reason", ""))); return 3
+        unmet = [d for d in hard_deps(steps, sid) if status_of(st, d) != "done"]
+        if unmet and not a.force:
+            sys.stderr.write("prd-state: %s depends on %s, not done yet\n"
+                             % (label(sid), ", ".join(label(d) for d in unmet))); return 3
+        entry = st["steps"].setdefault(sid, {})
+        entry.update({"status": "in-progress", "started": now()})
+        entry.setdefault("commits", [])
+        save_state(fd, st)
+        print("%s in progress (%s)" % (label(sid), steps[sid]["repo"]))
+        return 0
+
+    if a.cmd == "done":
+        sid = parse_id(a.step)
+        if sid not in steps:
+            sys.stderr.write("prd-state: %s does not exist\n" % label(sid)); return 2
+        if status_of(st, sid) != "in-progress" and not a.force:
+            sys.stderr.write("prd-state: %s is %s, not in progress — start it first\n"
+                             % (label(sid), status_of(st, sid))); return 3
+        entry = st["steps"].setdefault(sid, {})
+        entry["status"] = "done"
+        entry["finished"] = now()
+        entry["commits"] = entry.get("commits", []) + a.commit
+        save_state(fd, st)
+        print("%s done%s" % (label(sid), (" — " + ", ".join(a.commit)) if a.commit else ""))
+        for story, by in sorted(story_map(steps).items(), key=lambda kv: int(kv[0].split("-")[1])):
+            if sid not in by or st["stories"].get(story, {}).get("checked"):
+                continue
+            if all(status_of(st, s) == "done" for s in by):
+                print("STORY READY: %s (delivered by %s) — run its story check"
+                      % (story, ", ".join(label(s) for s in sorted(by, key=step_key))))
+        return 0
+
+    if a.cmd == "stuck":
+        sid = parse_id(a.step)
+        if sid not in steps:
+            sys.stderr.write("prd-state: %s does not exist\n" % label(sid)); return 2
+        entry = st["steps"].setdefault(sid, {})
+        entry.update({"status": "stuck", "reason": a.reason, "stuck_at": now()})
+        save_state(fd, st)
+        print("%s stuck: %s" % (label(sid), a.reason))
+        return 0
+
+    if a.cmd == "story-checked":
+        if not re.fullmatch(r"S-\d+", a.story):
+            sys.stderr.write("prd-state: not a story id: %r\n" % a.story); return 2
+        st["stories"][a.story] = {"checked": a.result, "at": now()}
+        save_state(fd, st)
+        print("%s checked: %s" % (a.story, a.result))
+        return 0
+
+    # status
+    ready = [s for s in order if is_ready(steps, st, s)]
+    smap = story_map(steps)
+    if a.json:
+        print(json.dumps({"steps": {label(s): dict(st["steps"].get(s, {"status": "todo"}),
+                                                    repo=steps[s]["repo"], ready=s in ready) for s in order},
+                          "ready": [label(s) for s in ready],
+                          "stories": {k: {"steps": [label(s) for s in sorted(v, key=step_key)],
+                                          "done": sum(1 for s in v if status_of(st, s) == "done"),
+                                          "checked": st["stories"].get(k, {}).get("checked")}
+                                      for k, v in smap.items()}}, indent=2))
+        return 0
+    print("%-9s %-10s %-12s %-22s %s" % ("step", "repo", "status", "depends on", "commits / note"))
+    for s in order:
+        e = st["steps"].get(s, {})
+        deps = ", ".join(label(d["id"]) + (" (c-o)" if d["kind"] != "hard" else "") for d in steps[s]["deps"]) or "-"
+        note = ", ".join(e.get("commits", [])) or e.get("reason", "")
+        print("%-9s %-10s %-12s %-22s %s" % (label(s), steps[s]["repo"], status_of(st, s), deps, note))
+    print()
+    print("ready: %s" % (", ".join(label(s) for s in ready) or "none"))
+    print()
+    for story in sorted(smap, key=lambda k: int(k.split("-")[1])):
+        by = smap[story]
+        done = sum(1 for s in by if status_of(st, s) == "done")
+        chk = st["stories"].get(story, {}).get("checked") or "not yet"
+        print("%s  %d/%d steps done  checked: %s" % (story, done, len(by), chk))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

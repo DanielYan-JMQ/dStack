@@ -1,0 +1,15 @@
+{
+  "feature": "{{FEATURE}}",
+  "suite": "sdd",
+  "stage": "requirements",
+  "agent_a_cmd": "",
+  "agent_b_cmd": "",
+  "agent_c_cmd": "",
+  "project_dir": "",
+  "repos": [],
+  "project_rules_dir": "",
+  "git_base_ref": "",
+  "max_rounds": null,
+  "_todo": "EMPTY = INHERIT. Every key above is resolved task -> project -> skill default by `resolve-config` (on PATH from the plugin's bin/). Leave a key empty (\"\", [], null, or absent) to inherit from docs/agora/agora.project.json, and from the plugin's built-in default if that is absent too. Set a key here ONLY to override this one feature. Run `resolve-config --feature-dir docs/agora/{{FEATURE}} --explain` to see the effective value and which level supplied it. Note 0 and false count as SET, so max_rounds:0 overrides rather than inherits.",
+  "_comment": "Keys: agent_a_cmd = author/implementer, MUST resolve to a Claude variant (the skills stop with an error otherwise; check with `resolve-config --validate`). agent_b_cmd / agent_c_cmd = reviewers B and C (C is used by the 3-agent stages: design, implement); any preset. sdd-tasks uses agent_b_cmd as its single reviewer. project_dir = single repo to act on (empty = current git root). repos = multi-repo working set [{\"label\":\"backend\",\"path\":\"...\",\"base_ref\":\"\"}, ...] — first is primary (holds docs/agora/), used instead of project_dir when non-empty. project_rules_dir = shared project-context library (scaffold with /eureka:setup). git_base_ref = base git ref for diff-based stages. max_rounds = hard cap on review rounds per stage/plan. 'feature' and 'stage' are task-only and never inherited. See the feature README's 'Model presets' table (run-model.sh --list). stage tracks progress: requirements -> design -> tasks -> implement -> verify (-> verify-fix when findings need adjudication) -> done. suite is task-only and marks this feature as owned by the sdd-* skills; never remove it. Memory system: not yet defined."
+}

@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""
+prd-trace — traceability gates for the prd suite (no model calls).
+
+The prd suite threads stable ids through every artifact:
+
+  outputs/prd_final.md      ### PRD-N: <title>          (a title with "(withdrawn)" is retired)
+  outputs/stories/S-N.md    # S-N: <title> · **Covers:** PRD-1, PRD-3 · "- AC-M: ..." lines
+  outputs/edd.md            #### API-N / EV-N / DM-N / CFG-N: <title> · **Owner:** <repo> · **Consumers:** <repos|none>
+  outputs/plan/step-N.md    **Repo:** · **Depends on:** · **Delivers:** S-N.AC-M · **Implements:** · **Consumes:**
+  outputs/plan/plan.md      "## Not delivered by code" — story ACs deliberately met without code, one per line
+
+A structural gap (a requirement no story covers, a story AC no step delivers, an endpoint nobody
+implements) is cheap to find mechanically and expensive to find by a reviewer round. The stages run
+this BEFORE any model review; a failure goes straight back to the author.
+
+Checks:
+  --check stories   UNCOVERED  a live PRD requirement no story covers
+                    UNKNOWN    a story covers a PRD id that does not exist
+                    AC COUNT   a story with fewer than 2 or more than 8 acceptance criteria
+                    (warning)  a story covers a withdrawn requirement
+  --check plan      UNDELIVERED    a live story AC no step delivers (and not listed as exempt)
+                    UNKNOWN        Delivers / Implements / Consumes names an id that does not exist
+                    UNIMPLEMENTED  a contract item (API/EV/DM/CFG) no step implements
+                    WRONG OWNER    a contract item implemented by a step outside its Owner repo
+                    BACKEND-FIRST  a step consumes an item but does not depend (through hard edges)
+                                   on a step that implements it. A direct `(contract-only)` edge to
+                                   the implementer passes and is reported as a note.
+  --check tests     UNTESTED  a live story AC whose id (S-N.AC-M) appears in no test file of any
+                              repo given with --repo <label>=<path>. Exempt: ACs under
+                              "## Not delivered by code" in plan.md, and ACs marked MANUAL in
+                              outputs/story_checks/S-N.md. (Test file = under tests/, test/,
+                              __tests__/, or named *Test.php, *.test.*, *.spec.*, *_test.*.)
+  --matrix          Markdown table PRD → story → AC → delivering steps.
+
+Step files are parsed by the sibling `plan-graph --json`, so both tools read steps the same way.
+
+Usage:
+  prd-trace --feature-dir docs/agora/<feature> --check stories|plan [--json]
+  prd-trace --feature-dir docs/agora/<feature> --check tests --repo backend=../api --repo frontend=../web
+  prd-trace --feature-dir docs/agora/<feature> --matrix
+
+Exit: 0 ok · 2 usage / missing files · 3 a check failed.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+PRD_RE = re.compile(r"^###\s+(PRD-\d+):\s*(.*)$")
+STORY_FILE_RE = re.compile(r"^S-(\d+)\.md$")
+STORY_TITLE_RE = re.compile(r"^#{1,3}\s+(S-\d+):\s*(.*)$")
+COVERS_RE = re.compile(r"^\*\*Covers:\*\*\s*(.*)$")
+AC_RE = re.compile(r"^\s*[-*]\s*\**AC-(\d+)\**\s*:")
+CONTRACT_RE = re.compile(r"^#{2,5}\s+((?:API|EV|DM|CFG)-\d+):\s*(.*)$")
+OWNER_RE = re.compile(r"\*\*Owner:\*\*\s*([A-Za-z0-9_.-]+)")
+CONSUMERS_RE = re.compile(r"\*\*Consumers:\*\*\s*([^·\n]+)")
+PRD_ID_RE = re.compile(r"\bPRD-\d+\b")
+AC_ID_RE = re.compile(r"\bS-\d+\.AC-\d+\b")
+EXEMPT_HEADING_RE = re.compile(r"^##\s+Not delivered by code\s*$", re.I)
+
+
+def consumer_labels(text):
+    """`frontend, admin (reads it from GET /api/features)` → ['frontend', 'admin'].
+    The label is the first word of each comma item; notes after it are ignored."""
+    out = []
+    for item in text.split(","):
+        m = re.match(r"\s*`?([A-Za-z0-9_.-]+)", item)
+        if m and m.group(1).lower() != "none":
+            out.append(m.group(1))
+    return out
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read().splitlines()
+
+
+def load_prd(fd):
+    path = os.path.join(fd, "outputs", "prd_final.md")
+    if not os.path.isfile(path):
+        return None
+    reqs = {}
+    for line in read(path):
+        m = PRD_RE.match(line.strip())
+        if m:
+            reqs[m.group(1)] = {"title": m.group(2).strip(),
+                                "withdrawn": "(withdrawn)" in m.group(2).lower()}
+    return reqs
+
+
+def load_stories(fd):
+    d = os.path.join(fd, "outputs", "stories")
+    stories = {}
+    if not os.path.isdir(d):
+        return stories
+    for fn in sorted(os.listdir(d), key=lambda f: int(STORY_FILE_RE.match(f).group(1)) if STORY_FILE_RE.match(f) else 0):
+        m = STORY_FILE_RE.match(fn)
+        if not m:
+            continue
+        sid = "S-" + m.group(1)
+        s = {"title": "", "covers": [], "acs": [], "withdrawn": False, "file": fn}
+        for line in read(os.path.join(d, fn)):
+            t = STORY_TITLE_RE.match(line.strip())
+            if t and not s["title"]:
+                s["title"] = t.group(2).strip()
+                s["withdrawn"] = "(withdrawn)" in t.group(2).lower()
+                if t.group(1) != sid:
+                    s["id_mismatch"] = t.group(1)
+            c = COVERS_RE.match(line.strip())
+            if c:
+                s["covers"] = PRD_ID_RE.findall(c.group(1))
+            a = AC_RE.match(line)
+            if a:
+                ac = "%s.AC-%s" % (sid, a.group(1))
+                if ac not in s["acs"]:
+                    s["acs"].append(ac)
+        stories[sid] = s
+    return stories
+
+
+def load_contract(fd):
+    path = os.path.join(fd, "outputs", "edd.md")
+    if not os.path.isfile(path):
+        return None
+    items, current, seen = {}, None, 0
+    for line in read(path):
+        m = CONTRACT_RE.match(line.strip())
+        if m:
+            current = m.group(1)
+            items[current] = {"title": m.group(2).strip(), "owner": "", "consumers": []}
+            seen = 0
+            continue
+        if current and seen < 6:
+            seen += 1
+            o = OWNER_RE.search(line)
+            if o:
+                items[current]["owner"] = o.group(1)
+            c = CONSUMERS_RE.search(line)
+            if c:
+                items[current]["consumers"] = consumer_labels(c.group(1))
+    return items
+
+
+def load_steps(fd):
+    plan_dir = os.path.join(fd, "outputs", "plan")
+    if not os.path.isdir(plan_dir):
+        return None
+    pg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan-graph")
+    p = subprocess.run([sys.executable, pg, "--plans-dir", plan_dir, "--json"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.stderr.write("prd-trace: plan-graph failed: %s\n" % p.stderr.strip())
+        return None
+    return json.loads(p.stdout).get("steps", {})
+
+
+def load_exempt(fd):
+    path = os.path.join(fd, "outputs", "plan", "plan.md")
+    exempt, on = set(), False
+    if not os.path.isfile(path):
+        return exempt
+    for line in read(path):
+        if EXEMPT_HEADING_RE.match(line.strip()):
+            on = True
+            continue
+        if on and line.startswith("## "):
+            break
+        if on:
+            exempt.update(AC_ID_RE.findall(line))
+    return exempt
+
+
+def step_key(sid):
+    return (1, int(sid.split("-")[1])) if sid.startswith("fix") else (0, int(sid))
+
+
+def name(sid):
+    return "ST-" + sid
+
+
+def check_stories(fd):
+    errors, warnings = [], []
+    prd = load_prd(fd)
+    if prd is None:
+        return None, ["outputs/prd_final.md is missing"], []
+    stories = load_stories(fd)
+    if not stories:
+        return None, ["no outputs/stories/S-N.md files"], []
+    live_stories = {k: v for k, v in stories.items() if not v["withdrawn"]}
+    for sid, s in live_stories.items():
+        if s.get("id_mismatch"):
+            errors.append("ID MISMATCH: %s has the heading %s" % (s["file"], s["id_mismatch"]))
+        for pid in s["covers"]:
+            if pid not in prd:
+                errors.append("UNKNOWN: %s covers %s, which is not in prd_final.md" % (sid, pid))
+            elif prd[pid]["withdrawn"]:
+                warnings.append("%s covers withdrawn %s" % (sid, pid))
+        n = len(s["acs"])
+        if n < 2 or n > 8:
+            errors.append("AC COUNT: %s has %d acceptance criteria (allowed 2..8)" % (sid, n))
+        if not s["covers"]:
+            errors.append("NO COVERS: %s has no **Covers:** line" % sid)
+    for pid, r in prd.items():
+        if r["withdrawn"]:
+            continue
+        if not any(pid in s["covers"] for s in live_stories.values()):
+            errors.append("UNCOVERED: %s (%s) — no story covers it" % (pid, r["title"]))
+    return {"prd": prd, "stories": stories}, errors, warnings
+
+
+def check_plan(fd):
+    errors, warnings, notes = [], [], []
+    stories = load_stories(fd)
+    contract = load_contract(fd)
+    steps = load_steps(fd)
+    if contract is None:
+        return None, ["outputs/edd.md is missing"], [], []
+    if steps is None:
+        return None, ["outputs/plan/ has no parseable step files"], [], []
+    exempt = load_exempt(fd)
+    live_acs = [ac for s in stories.values() if not s["withdrawn"] for ac in s["acs"]]
+    all_acs = {ac for s in stories.values() for ac in s["acs"]}
+
+    delivered = {}
+    for sid in sorted(steps, key=step_key):
+        st = steps[sid]
+        for tok in st["delivers"]:
+            if re.fullmatch(r"S-\d+", tok):
+                if tok not in stories:
+                    errors.append("UNKNOWN: %s delivers %s, which is not a story" % (name(sid), tok))
+                    continue
+                for ac in stories[tok]["acs"]:
+                    delivered.setdefault(ac, []).append(sid)
+            elif AC_ID_RE.fullmatch(tok):
+                if tok not in all_acs:
+                    errors.append("UNKNOWN: %s delivers %s, which is not a story AC" % (name(sid), tok))
+                    continue
+                delivered.setdefault(tok, []).append(sid)
+            else:
+                errors.append("UNKNOWN: %s delivers %s (expected S-N.AC-M)" % (name(sid), tok))
+        for field in ("implements", "consumes"):
+            verb = "implements" if field == "implements" else "consumes"
+            for tok in st[field]:
+                if tok not in contract:
+                    errors.append("UNKNOWN: %s %s %s, which is not in the EDD contract"
+                                  % (name(sid), verb, tok))
+    for ac in live_acs:
+        if ac not in delivered and ac not in exempt:
+            errors.append("UNDELIVERED: %s — no step delivers it (or list it under "
+                          "'## Not delivered by code' in plan.md with a reason)" % ac)
+
+    implementers = {}
+    for sid, st in steps.items():
+        for tok in st["implements"]:
+            implementers.setdefault(tok, []).append(sid)
+    for cid, item in contract.items():
+        impl = implementers.get(cid, [])
+        if not impl:
+            errors.append("UNIMPLEMENTED: %s (%s) — no step implements it" % (cid, item["title"]))
+            continue
+        if item["owner"]:
+            wrong = [s for s in impl if steps[s]["repo"] != item["owner"]]
+            if wrong:
+                errors.append("WRONG OWNER: %s is owned by %s but implemented by %s"
+                              % (cid, item["owner"], ", ".join("%s (%s)" % (name(s), steps[s]["repo"]) for s in wrong)))
+        else:
+            warnings.append("%s has no **Owner:** line in the EDD" % cid)
+
+    hard = {sid: [d["id"] for d in st["deps"] if d["kind"] == "hard"] for sid, st in steps.items()}
+
+    def reach(sid):
+        seen, stack = set(), list(hard.get(sid, []))
+        while stack:
+            x = stack.pop()
+            if x in seen or x not in steps:
+                continue
+            seen.add(x)
+            stack.extend(hard.get(x, []))
+        return seen
+
+    for sid in sorted(steps, key=step_key):
+        st = steps[sid]
+        for cid in st["consumes"]:
+            impl = [s for s in implementers.get(cid, []) if s != sid]
+            if not impl or cid not in contract:
+                continue
+            if sid in implementers.get(cid, []):
+                continue
+            if set(impl) & reach(sid):
+                continue
+            soft = {d["id"] for d in st["deps"] if d["kind"] == "contract-only"}
+            if set(impl) & soft:
+                notes.append("contract-only: %s consumes %s and builds against the contract of %s "
+                             "(a mock); it must be re-checked against the real endpoint at verify"
+                             % (name(sid), cid, ", ".join(name(s) for s in sorted(set(impl) & soft, key=step_key))))
+                continue
+            errors.append("BACKEND-FIRST: %s consumes %s but does not depend on %s, which implements it "
+                          "(add the dependency, or mark it `(contract-only)` when a mock is safe)"
+                          % (name(sid), cid, ", ".join(name(s) for s in sorted(impl, key=step_key))))
+        for cid in st["consumes"]:
+            cons = contract.get(cid, {}).get("consumers", [])
+            if cons and st["repo"] not in cons:
+                warnings.append("%s (%s) consumes %s, but the EDD lists consumers: %s"
+                                % (name(sid), st["repo"], cid, ", ".join(cons)))
+    return {"delivered": delivered, "steps": steps, "contract": contract}, errors, warnings, notes
+
+
+TEST_PATH_RE = re.compile(r"(^|/)(tests?|__tests__)/|Test\.php$|\.(test|spec)\.[A-Za-z]+$|_test\.[A-Za-z]+$")
+SKIP_DIRS = {".git", "node_modules", "vendor", "dist", "build", "storage", "coverage"}
+
+
+def load_manual(fd):
+    d = os.path.join(fd, "outputs", "story_checks")
+    manual = set()
+    if os.path.isdir(d):
+        for fn in os.listdir(d):
+            if fn.endswith(".md"):
+                for line in read(os.path.join(d, fn)):
+                    if "MANUAL" in line:
+                        manual.update(AC_ID_RE.findall(line))
+    return manual
+
+
+def check_tests(fd, repos):
+    errors, notes = [], []
+    stories = load_stories(fd)
+    if not stories:
+        return None, ["no outputs/stories/S-N.md files"], []
+    wanted = [ac for s in stories.values() if not s["withdrawn"] for ac in s["acs"]]
+    exempt = load_exempt(fd) | load_manual(fd)
+    found = {}
+    for label, root in repos.items():
+        if not os.path.isdir(root):
+            return None, ["repo %s path does not exist: %s" % (label, root)], []
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for fn in sorted(files):
+                rel = os.path.relpath(os.path.join(dirpath, fn), root)
+                if not TEST_PATH_RE.search(rel):
+                    continue
+                try:
+                    for i, line in enumerate(open(os.path.join(dirpath, fn), encoding="utf-8", errors="replace"), 1):
+                        for ac in AC_ID_RE.findall(line):
+                            found.setdefault(ac, "%s:%s:%d" % (label, rel, i))
+                except OSError:
+                    continue
+    for ac in wanted:
+        if ac in found:
+            notes.append("%s — %s" % (ac, found[ac]))
+        elif ac in exempt:
+            notes.append("%s — exempt (manual / not delivered by code)" % ac)
+        else:
+            errors.append("UNTESTED: %s — no test names it (add the id to the test name or a comment)" % ac)
+    return {"found": found}, errors, notes
+
+
+def matrix(fd):
+    prd = load_prd(fd) or {}
+    stories = load_stories(fd)
+    steps = load_steps(fd) or {}
+    delivered = {}
+    for sid, st in steps.items():
+        for tok in st["delivers"]:
+            acs = stories[tok]["acs"] if tok in stories else [tok]
+            for ac in acs:
+                delivered.setdefault(ac, []).append(sid)
+    lines = ["| PRD | Story | AC | Steps |", "|---|---|---|---|"]
+    for pid in sorted(prd, key=lambda p: int(p.split("-")[1])):
+        if prd[pid]["withdrawn"]:
+            lines.append("| %s | — | — | withdrawn |" % pid)
+            continue
+        covering = [sid for sid, s in stories.items() if pid in s["covers"] and not s["withdrawn"]]
+        if not covering:
+            lines.append("| %s | (none) | — | — |" % pid)
+            continue
+        for sid in covering:
+            for ac in stories[sid]["acs"]:
+                ds = sorted(set(delivered.get(ac, [])), key=step_key)
+                lines.append("| %s | %s | %s | %s |" % (pid, sid, ac, ", ".join(name(s) for s in ds) or "(none)"))
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Traceability gates for the prd suite.")
+    ap.add_argument("--feature-dir", required=True)
+    ap.add_argument("--check", choices=["stories", "plan", "tests"])
+    ap.add_argument("--repo", action="append", default=[], metavar="LABEL=PATH")
+    ap.add_argument("--matrix", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    fd = os.path.abspath(a.feature_dir)
+    if not os.path.isdir(fd):
+        sys.stderr.write("prd-trace: no such feature dir: %s\n" % fd)
+        return 2
+    if a.matrix:
+        print(matrix(fd))
+        return 0
+    if not a.check:
+        sys.stderr.write("prd-trace: give --check stories|plan or --matrix\n")
+        return 2
+    if a.check == "stories":
+        data, errors, warnings = check_stories(fd)
+        notes = []
+    elif a.check == "tests":
+        repos = {}
+        for item in a.repo:
+            if "=" not in item:
+                sys.stderr.write("prd-trace: --repo expects LABEL=PATH\n")
+                return 2
+            k, v = item.split("=", 1)
+            repos[k] = v
+        if not repos:
+            sys.stderr.write("prd-trace: --check tests needs at least one --repo LABEL=PATH\n")
+            return 2
+        data, errors, notes = check_tests(fd, repos)
+        warnings = []
+    else:
+        data, errors, warnings, notes = check_plan(fd)
+    if data is None:
+        for e in errors:
+            sys.stderr.write("prd-trace: %s\n" % e)
+        return 2
+    if a.json:
+        print(json.dumps({"check": a.check, "errors": errors, "warnings": warnings, "notes": notes},
+                         indent=2))
+    else:
+        print("prd-trace --check %s" % a.check)
+        for e in errors:
+            print("  %s" % e)
+        for w in warnings:
+            print("  WARNING: %s" % w)
+        for n in notes:
+            print("  note — %s" % n)
+        print("RESULT: %s" % ("FAIL — %d error(s) (exit 3)" % len(errors) if errors else "OK (exit 0)"))
+    return 3 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

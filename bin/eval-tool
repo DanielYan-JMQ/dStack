@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+"""eval-tool — deterministic workspace isolation, blinding, leak-check, and unblinding for modules/discipline/.
+
+Subcommands:
+  eval-tool prep --repo PATH --out DIR [--skill NAME] [--strip-module MOD] [--json]
+      Creates two neutral workspaces (`ws-1` candidate, `ws-2` control) from the same base repo.
+      Strips the target skill/module inside `ws-2` so the control agent cannot read it, and writes
+      `manifest.json` outside both workspaces.
+
+  eval-tool run --work DIR --prompt-1 FILE --prompt-2 FILE (--preset NAME | --cmd CMD) [--timeout SEC] [--parallel] [--no-worker-rules] [--json]
+      Runs `ws-1` and `ws-2` via `bin/run-model.sh` with `AGORA_CALL_LOG=<DIR>/calls.jsonl`,
+      captures exact monotonic `wall_sec`, `prompt_bytes`, `out_bytes`, exit codes, stdout/stderr
+      logs, and CLI token counts (when printed), and writes `<DIR>/metrics.json`.
+
+  eval-tool blind --ws1 DIR --ws2 DIR --rel SUBPATH --out BLIND_DIR [--labels X,Y] [--skill NAME] [--strip-dir NAME]... [--exclude-file NAME]... [--json]
+      Randomizes `submission-<L1>` / `submission-<L2>` assignment via `secrets.choice`, copies only
+      normalized deliverables under `--rel` (excluding metadata dirs/files), scrubs workspace paths
+      and tool markers, runs a fail-closed leak check, writes `<BLIND_DIR>.key.json` outside
+      `<BLIND_DIR>`, and prints line/byte telemetry.
+
+  eval-tool unblind --key FILE [--json]
+      Reveals the blinded submission mapping and telemetry from `<BLIND_DIR>.key.json`.
+
+  eval-tool report --key FILE --score LABEL=N --score LABEL=N [--metrics FILE] [--downstream ws-1=pass|fail] [--downstream ws-2=pass|fail] [--rework ws-1=N] [--rework ws-2=N] [--json]
+      Unblinds `/30` scores, merges upfront `wall_sec`/token metrics + downstream build/rework proof,
+      and computes the deterministic verdict (`PROMOTE`, `SWAP-CHECK`, `ITERATE`, or `TRIM / DROP`).
+
+Exit: 0 ok · 1 leak check failed, model run failed, or invalid input · 2 usage error.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin")
+
+FORBIDDEN_DIR_WORDS = ("arm-a", "arm-b", "baseline", "candidate", "benchmark")
+DEFAULT_STRIP_DIRS = {".git", "__pycache__", "history", ".pytest_cache"}
+DEFAULT_STRIP_FILES = {"agora.json", "design-approved.json", "status.json", "run.json", "manifest.json"}
+TEXT_EXTS = {
+    ".md", ".txt", ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".yaml", ".yml",
+    ".toml", ".sh", ".go", ".rs", ".java", ".rb", ".php", ".sql", ".html", ".css",
+}
+TOOL_MARKER_RE = re.compile(r"<!--\s*generated-by:[^>]*-->\n?", re.I)
+
+
+def git_head(repo):
+    try:
+        p = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return p.stdout.strip() if p.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def normalize_skill_name(raw):
+    if not raw:
+        return ""
+    cleaned = raw.strip().rstrip("/")
+    if os.path.basename(cleaned) == "SKILL.md":
+        return os.path.basename(os.path.dirname(cleaned))
+    return os.path.basename(cleaned)
+
+
+def copy_clean_tree(src, dst):
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+
+
+def init_clean_git_repo(dst):
+    subprocess.run(["git", "-C", dst, "init", "-q"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", dst, "config", "user.email", "eval@example.com"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", dst, "config", "user.name", "Eval"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", dst, "add", "-A"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", dst, "commit", "-q", "--allow-empty", "-m", "init"], check=True, capture_output=True, text=True)
+
+
+def cmd_prep(args):
+    repo = os.path.abspath(args.repo)
+    out = os.path.abspath(args.out)
+    if not os.path.isdir(repo):
+        print(f"error: repo directory not found: {repo}", file=sys.stderr)
+        return 2
+
+    lower_out = out.lower()
+    bad_words = [w for w in FORBIDDEN_DIR_WORDS if w in lower_out]
+    if bad_words:
+        print(f"error: --out path contains blinding-leak word(s): {', '.join(bad_words)}", file=sys.stderr)
+        return 1
+
+    os.makedirs(out, exist_ok=True)
+    ws1 = os.path.join(out, "ws-1")
+    ws2 = os.path.join(out, "ws-2")
+    copy_clean_tree(repo, ws1)
+    copy_clean_tree(repo, ws2)
+
+    skill_name = normalize_skill_name(args.skill)
+    stripped = []
+    if skill_name:
+        for rel in (
+            os.path.join("skills", skill_name),
+            os.path.join(".claude", "skills", skill_name),
+        ):
+            target = os.path.join(ws2, rel)
+            if os.path.exists(target):
+                if os.path.isdir(target):
+                    shutil.rmtree(target)
+                else:
+                    os.unlink(target)
+                stripped.append(rel)
+    for mod in (args.strip_module or []):
+        target = os.path.join(ws2, "modules", mod)
+        if os.path.isdir(target):
+            shutil.rmtree(target)
+            stripped.append(os.path.join("modules", mod))
+
+    init_clean_git_repo(ws1)
+    init_clean_git_repo(ws2)
+
+    manifest = {
+        "base_repo": repo,
+        "base_commit": git_head(repo),
+        "skill": skill_name,
+        "ws_1": {"path": ws1, "role": "candidate (with skill)"},
+        "ws_2": {"path": ws2, "role": "control (raw prompt)", "stripped": stripped},
+    }
+    manifest_path = os.path.join(out, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
+
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+        return 0
+
+    print(f"EVAL-PREP: {out}")
+    print(f"  ws-1 (candidate): {ws1}")
+    print(f"  ws-2 (control):   {ws2}")
+    if stripped:
+        print(f"  stripped in ws-2: {', '.join(stripped)}")
+    print(f"  manifest:         {manifest_path}")
+    return 0
+
+
+def is_text_file(path):
+    _, ext = os.path.splitext(path)
+    return ext.lower() in TEXT_EXTS
+
+
+def copy_and_scrub(src_root, dst_root, scrub_strings, strip_dirs, strip_files):
+    files = 0
+    lines = 0
+    total_bytes = 0
+    if os.path.isfile(src_root):
+        os.makedirs(dst_root, exist_ok=True)
+        dest_file = os.path.join(dst_root, os.path.basename(src_root))
+        raw = open(src_root, encoding="utf-8", errors="replace").read()
+        for s in scrub_strings:
+            if s:
+                raw = raw.replace(s, "<repo>")
+        raw = TOOL_MARKER_RE.sub("", raw)
+        with open(dest_file, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        return 1, len(raw.splitlines()), len(raw.encode("utf-8"))
+
+    for root, dirs, fnames in os.walk(src_root):
+        dirs[:] = sorted(d for d in dirs if d not in strip_dirs)
+        rel_dir = os.path.relpath(root, src_root)
+        target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+        os.makedirs(target_dir, exist_ok=True)
+        for fn in sorted(fnames):
+            if fn in strip_files:
+                continue
+            sp = os.path.join(root, fn)
+            dp = os.path.join(target_dir, fn)
+            if is_text_file(sp):
+                raw = open(sp, encoding="utf-8", errors="replace").read()
+                for s in scrub_strings:
+                    if s:
+                        raw = raw.replace(s, "<repo>")
+                raw = TOOL_MARKER_RE.sub("", raw)
+                with open(dp, "w", encoding="utf-8") as fh:
+                    fh.write(raw)
+                files += 1
+                lines += len(raw.splitlines())
+                total_bytes += len(raw.encode("utf-8"))
+            else:
+                shutil.copy2(sp, dp)
+                files += 1
+                total_bytes += os.path.getsize(dp)
+    return files, lines, total_bytes
+
+
+def scan_leaks(blind_dir, skill_name):
+    patterns = [
+        re.compile(r"\b(?:ws-1|ws-2|arm-a|arm-b)\b", re.I),
+        re.compile(r"<!--\s*generated-by:", re.I),
+    ]
+    if skill_name:
+        patterns.append(re.compile(rf"(?:/eureka:|skills/){re.escape(skill_name)}\b", re.I))
+    leaks = []
+    for root, _, fnames in os.walk(blind_dir):
+        for fn in sorted(fnames):
+            full = os.path.join(root, fn)
+            if not is_text_file(full):
+                continue
+            rel = os.path.relpath(full, blind_dir)
+            for lineno, line in enumerate(open(full, encoding="utf-8", errors="replace"), 1):
+                for pat in patterns:
+                    m = pat.search(line)
+                    if m:
+                        leaks.append(f"{rel}:{lineno}: leaked `{m.group(0)}`")
+    return leaks
+
+
+def cmd_blind(args):
+    ws1 = os.path.abspath(args.ws1)
+    ws2 = os.path.abspath(args.ws2)
+    out = os.path.abspath(args.out)
+    labels = [x.strip() for x in args.labels.split(",") if x.strip()]
+    if len(labels) != 2 or labels[0] == labels[1]:
+        print("error: --labels must be two distinct labels, e.g. X,Y or P,Q", file=sys.stderr)
+        return 2
+
+    src1 = os.path.join(ws1, args.rel) if args.rel else ws1
+    src2 = os.path.join(ws2, args.rel) if args.rel else ws2
+    for label_src, p in (("ws1", src1), ("ws2", src2)):
+        if not os.path.exists(p):
+            print(f"error: {label_src} deliverable path not found: {p}", file=sys.stderr)
+            return 2
+
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(out, exist_ok=True)
+
+    swap = secrets.choice([True, False])
+    pairs = (
+        [(labels[0], "ws-2", "control", src2, ws2), (labels[1], "ws-1", "candidate", src1, ws1)]
+        if swap
+        else [(labels[0], "ws-1", "candidate", src1, ws1), (labels[1], "ws-2", "control", src2, ws2)]
+    )
+
+    strip_dirs = set(DEFAULT_STRIP_DIRS) | set(args.strip_dir or [])
+    strip_files = set(DEFAULT_STRIP_FILES) | set(args.exclude_file or [])
+    scrub_strings = sorted({
+        args.ws1.rstrip("/"), args.ws2.rstrip("/"),
+        ws1, ws2, os.path.realpath(ws1), os.path.realpath(ws2),
+    }, key=len, reverse=True)
+    skill_name = normalize_skill_name(args.skill)
+
+    mapping = {}
+    telemetry = {}
+    for lbl, ws_tag, role, src_path, ws_root in pairs:
+        sub_name = f"submission-{lbl}"
+        dst = os.path.join(out, sub_name)
+        fcount, lcount, bcount = copy_and_scrub(src_path, dst, scrub_strings, strip_dirs, strip_files)
+        mapping[sub_name] = {"workspace": ws_tag, "role": role, "source": ws_root}
+        telemetry[sub_name] = {"files": fcount, "lines": lcount, "bytes": bcount}
+
+    leaks = scan_leaks(out, skill_name)
+    key_path = out + ".key.json"
+    key_data = {
+        "blind_dir": out,
+        "labels": labels,
+        "skill": skill_name,
+        "mapping": mapping,
+        "telemetry": telemetry,
+        "leaks": leaks,
+    }
+    with open(key_path, "w", encoding="utf-8") as fh:
+        json.dump(key_data, fh, indent=2)
+        fh.write("\n")
+
+    if leaks:
+        if args.json:
+            print(json.dumps({"status": "fail", "leaks": leaks, "key": key_path}, indent=2))
+        else:
+            print(f"EVAL-BLIND: FAIL ({len(leaks)} blinding leak(s))", file=sys.stderr)
+            for lk in leaks:
+                print(f"  LEAK: {lk}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps({"status": "pass", "blind_dir": out, "key": key_path, "telemetry": telemetry}, indent=2))
+        return 0
+
+    print(f"EVAL-BLIND: PASS ({out})")
+    for sub_name, t in sorted(telemetry.items()):
+        print(f"  {sub_name}: {t['files']} files, {t['lines']} lines, {t['bytes']} bytes")
+    print(f"  key (do not pass to judge): {key_path}")
+    return 0
+
+
+def _usage_dict_tokens(u):
+    if not isinstance(u, dict):
+        return None
+    in_t = u.get("input_tokens", u.get("prompt_tokens"))
+    cache_create = u.get("cache_creation_input_tokens") or 0
+    cache_read = u.get("cache_read_input_tokens") or 0
+    out_t = u.get("output_tokens", u.get("completion_tokens"))
+    tot_t = u.get("total_tokens")
+    if not any(isinstance(x, int) for x in (in_t, out_t, tot_t)) and not (cache_create or cache_read):
+        return None
+    in_sum = (in_t or 0) + cache_create + cache_read if (in_t is not None or cache_create or cache_read) else None
+    out_sum = out_t if isinstance(out_t, int) else None
+    if isinstance(tot_t, int) and tot_t >= ((in_sum or 0) + (out_sum or 0)):
+        total = tot_t
+    elif in_sum is not None or out_sum is not None:
+        total = (in_sum or 0) + (out_sum or 0)
+    else:
+        total = tot_t
+    return {"total_tokens": total, "input_tokens": in_sum, "output_tokens": out_sum}
+
+
+def extract_tokens(stdout_text, stderr_text=""):
+    """Extract CLI token usage cleanly without letting model prose spoof counts.
+
+    - Codex prints `tokens used\\n<N>` on stderr tail.
+    - Structured CLI envelopes (Claude `--output-format json` / `stream-json` JSONL) emit valid
+      JSON objects with `usage` / `modelUsage` or top-level token fields on every non-empty line.
+    """
+    # 1. Check Codex stderr tail first (never parse prose stdout for "tokens used")
+    if stderr_text:
+        tail = "\n".join(stderr_text.splitlines()[-25:])
+        m_codex = re.findall(r"tokens\s+used\s*\n\s*([\d,]+)", tail, re.I)
+        if m_codex:
+            return {"total_tokens": int(m_codex[-1].replace(",", "")), "input_tokens": None, "output_tokens": None}
+
+    # 2. Check structured JSON / JSONL envelope on stdout (every non-empty line must be a JSON dict)
+    raw = (stdout_text or "").strip()
+    if raw:
+        parsed_objs = []
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed_objs = [obj]
+        except ValueError:
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            ok_jsonl = bool(lines)
+            for ln in lines:
+                try:
+                    item = json.loads(ln)
+                    if not isinstance(item, dict):
+                        ok_jsonl = False
+                        break
+                    parsed_objs.append(item)
+                except ValueError:
+                    ok_jsonl = False
+                    break
+            if not ok_jsonl:
+                parsed_objs = []
+
+        if parsed_objs:
+            # Prefer a final summary envelope with modelUsage/usage (e.g., Claude `type: result`)
+            for obj in reversed(parsed_objs):
+                if obj.get("type") == "result" and isinstance(obj.get("usage"), dict):
+                    res = _usage_dict_tokens(obj["usage"])
+                    if res:
+                        return res
+            # Otherwise sum across turns/envelopes that carry usage dicts or top-level token fields
+            tot_in = 0
+            tot_out = 0
+            tot_all = 0
+            found = False
+            for obj in parsed_objs:
+                u = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
+                res = _usage_dict_tokens(u)
+                if res:
+                    found = True
+                    tot_in += res["input_tokens"] or 0
+                    tot_out += res["output_tokens"] or 0
+                    tot_all += res["total_tokens"] or 0
+            if found:
+                return {
+                    "total_tokens": tot_all,
+                    "input_tokens": tot_in or None,
+                    "output_tokens": tot_out or None,
+                }
+    return None
+
+
+def cmd_run(args):
+    work = os.path.abspath(args.work)
+    ws1 = os.path.join(work, "ws-1")
+    ws2 = os.path.join(work, "ws-2")
+    runner = os.path.join(BIN, "run-model.sh")
+    if not os.path.isfile(runner):
+        print(f"error: run-model.sh not found: {runner}", file=sys.stderr)
+        return 2
+
+    target_roles = [args.only] if args.only else ["ws-1", "ws-2"]
+    prompts = {}
+    if "ws-1" in target_roles:
+        if not args.prompt_1:
+            print("error: --prompt-1 is required when running ws-1", file=sys.stderr)
+            return 2
+        prompts["ws-1"] = os.path.abspath(args.prompt_1)
+    if "ws-2" in target_roles:
+        if not args.prompt_2:
+            print("error: --prompt-2 is required when running ws-2", file=sys.stderr)
+            return 2
+        prompts["ws-2"] = os.path.abspath(args.prompt_2)
+
+    ws_dirs = {"ws-1": ws1, "ws-2": ws2}
+    for r in target_roles:
+        if not os.path.isdir(ws_dirs[r]):
+            print(f"error: {r} not found: {ws_dirs[r]}", file=sys.stderr)
+            return 2
+        if not os.path.isfile(prompts[r]):
+            print(f"error: prompt for {r} not found: {prompts[r]}", file=sys.stderr)
+            return 2
+
+    calls_log = os.path.join(work, "calls.jsonl")
+    if not args.only and os.path.exists(calls_log):
+        os.unlink(calls_log)
+
+    def run_arm(role, ws_dir, prompt_file):
+        cmd = [runner, "--prompt-file", prompt_file, "--timeout", str(args.timeout)]
+        if args.preset:
+            cmd.extend(["--preset", args.preset])
+        else:
+            cmd.extend(["--cmd", args.raw_cmd])
+        if args.no_worker_rules:
+            cmd.append("--no-worker-rules")
+        env = dict(os.environ)
+        env["AGORA_CALL_LOG"] = calls_log
+        env["AGORA_CALL_ROLE"] = role
+        t0 = time.monotonic()
+        p = subprocess.run(cmd, cwd=ws_dir, env=env, capture_output=True, text=True)
+        wall = round(time.monotonic() - t0, 2)
+        out_log = os.path.join(work, f"{role}.out")
+        err_log = os.path.join(work, f"{role}.err")
+        with open(out_log, "w", encoding="utf-8") as fh:
+            fh.write(p.stdout)
+        with open(err_log, "w", encoding="utf-8") as fh:
+            fh.write(p.stderr)
+        tok = extract_tokens(p.stdout, p.stderr) or {}
+        return {
+            "role": role,
+            "workspace": ws_dir,
+            "exit_code": p.returncode,
+            "wall_sec": wall,
+            "prompt_bytes": os.path.getsize(prompt_file),
+            "out_bytes": len(p.stdout.encode("utf-8")),
+            "total_tokens": tok.get("total_tokens"),
+            "input_tokens": tok.get("input_tokens"),
+            "output_tokens": tok.get("output_tokens"),
+            "stdout_log": out_log,
+            "stderr_log": err_log,
+        }
+
+    # Preserve frozen sibling arm metrics when using --only
+    metrics_path = os.path.join(work, "metrics.json")
+    results = {}
+    if args.only and os.path.isfile(metrics_path):
+        try:
+            prev = json.load(open(metrics_path, encoding="utf-8")).get("arms", {})
+            results.update(prev)
+        except (OSError, ValueError):
+            pass
+
+    jobs = [(r, ws_dirs[r], prompts[r]) for r in target_roles]
+    if args.parallel and len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {role: pool.submit(run_arm, role, w, pf) for role, w, pf in jobs}
+            for role, fut in futs.items():
+                results[role] = fut.result()
+    else:
+        for role, w, pf in jobs:
+            results[role] = run_arm(role, w, pf)
+
+    # Enrich with latest AGORA_CALL_LOG answered_by for ran roles
+    if os.path.isfile(calls_log):
+        for ln in open(calls_log, encoding="utf-8", errors="replace"):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            r = rec.get("role")
+            if r in target_roles and r in results:
+                results[r]["answered_by"] = rec.get("answered_by")
+                results[r]["preset"] = rec.get("preset")
+
+    metrics = {
+        "work_dir": work,
+        "parallel": bool(args.parallel and len(jobs) > 1),
+        "calls_log": calls_log,
+        "arms": results,
+    }
+    with open(metrics_path, "w", encoding="utf-8") as fh:
+        json.dump(metrics, fh, indent=2)
+        fh.write("\n")
+
+    all_ok = all(results[r]["exit_code"] == 0 for r in target_roles)
+    if args.json:
+        print(json.dumps(metrics, indent=2))
+        return 0 if all_ok else 1
+
+    print(f"EVAL-RUN: {'OK' if all_ok else 'FAIL'} ({metrics_path})")
+    for r in target_roles:
+        a = results[r]
+        tok_s = f", tokens={a['total_tokens']}" if a["total_tokens"] is not None else ""
+        print(f"  {r}: exit={a['exit_code']}, wall={a['wall_sec']}s, out={a['out_bytes']}B{tok_s}")
+    return 0 if all_ok else 1
+
+
+def _parse_kv_pairs(pairs, val_cast, flag_name, allowed_keys=None):
+    out = {}
+    for item in (pairs or []):
+        if "=" not in item:
+            raise ValueError(f"{flag_name} expects KEY=VALUE (got {item!r})")
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if allowed_keys is not None and k not in allowed_keys:
+            raise ValueError(f"{flag_name} key must be one of {sorted(allowed_keys)} (got {k!r})")
+        if k in out:
+            raise ValueError(f"{flag_name} received duplicate key {k!r}")
+        out[k] = val_cast(v.strip())
+    return out
+
+
+def cmd_report(args):
+    key_path = os.path.abspath(args.key)
+    if not os.path.isfile(key_path):
+        print(f"error: key file not found: {key_path}", file=sys.stderr)
+        return 2
+    key_data = json.load(open(key_path, encoding="utf-8"))
+    mapping = key_data.get("mapping", {})
+    telemetry = key_data.get("telemetry", {})
+
+    try:
+        raw_scores = _parse_kv_pairs(args.score, float, "--score")
+        ds_map = _parse_kv_pairs(args.downstream, lambda s: s.lower(), "--downstream", allowed_keys={"ws-1", "ws-2"})
+        rework_map = _parse_kv_pairs(args.rework, int, "--rework", allowed_keys={"ws-1", "ws-2"})
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    for k, s in raw_scores.items():
+        if s < 0 or s > 30:
+            print(f"error: --score {k}={s} out of bounds (expected 0..30)", file=sys.stderr)
+            return 2
+
+    scores_by_ws = {}
+    telem_by_ws = {}
+    for sub_name, info in mapping.items():
+        ws_tag = info["workspace"]
+        lbl = sub_name.replace("submission-", "", 1)
+        matched = [k for k in (sub_name, lbl) if k in raw_scores]
+        if len(matched) > 1:
+            print(f"error: duplicate --score entries for {sub_name}", file=sys.stderr)
+            return 2
+        if matched:
+            scores_by_ws[ws_tag] = raw_scores[matched[0]]
+        telem_by_ws[ws_tag] = telemetry.get(sub_name, {})
+
+    if "ws-1" not in scores_by_ws or "ws-2" not in scores_by_ws:
+        print("error: --score must supply scores for both blinded labels in key file", file=sys.stderr)
+        return 2
+
+    metrics_arms = {}
+    if args.metrics:
+        mpath = os.path.abspath(args.metrics)
+        if not os.path.isfile(mpath):
+            print(f"error: metrics file not found: {mpath}", file=sys.stderr)
+            return 2
+        metrics_arms = json.load(open(mpath, encoding="utf-8")).get("arms", {})
+
+    c_score, b_score = scores_by_ws["ws-1"], scores_by_ws["ws-2"]
+    score_delta = round(c_score - b_score, 2)
+    c_lines = telem_by_ws["ws-1"].get("lines", 0)
+    b_lines = telem_by_ws["ws-2"].get("lines", 0)
+    line_ratio = round(c_lines / b_lines, 2) if b_lines > 0 else None
+
+    c_wall = metrics_arms.get("ws-1", {}).get("wall_sec")
+    b_wall = metrics_arms.get("ws-2", {}).get("wall_sec")
+    wall_ratio = round(c_wall / b_wall, 2) if (c_wall is not None and b_wall and b_wall > 0) else None
+
+    c_tok = metrics_arms.get("ws-1", {}).get("total_tokens")
+    b_tok = metrics_arms.get("ws-2", {}).get("total_tokens")
+    token_ratio = round(c_tok / b_tok, 2) if (c_tok is not None and b_tok and b_tok > 0) else None
+    cost_ratio = token_ratio if token_ratio is not None else wall_ratio
+
+    c_ds = ds_map.get("ws-1")
+    b_ds = ds_map.get("ws-2")
+    for k, v in ds_map.items():
+        if v not in ("pass", "fail"):
+            print(f"error: --downstream value must be pass or fail (got {k}={v})", file=sys.stderr)
+            return 2
+    for k, v in rework_map.items():
+        if v < 0:
+            print(f"error: --rework value must be >= 0 (got {k}={v})", file=sys.stderr)
+            return 2
+    ds_win = c_ds == "pass" and b_ds == "fail"
+    c_rework = rework_map.get("ws-1")
+    b_rework = rework_map.get("ws-2")
+    rework_regressed = c_rework is not None and b_rework is not None and c_rework > b_rework
+
+    if c_ds == "fail":
+        verdict = "ITERATE"
+        reason = "candidate failed downstream consumer verification; fix root cause before promoting"
+    elif rework_regressed:
+        verdict = "ITERATE"
+        reason = f"candidate required more downstream rework ({c_rework}) than control ({b_rework})"
+    elif cost_ratio is not None and cost_ratio > 3.0 and score_delta < 3 and not ds_win:
+        verdict = "TRIM / DROP"
+        reason = f"upfront cost ratio {cost_ratio}x exceeds 3.0x without decisive quality or downstream gain"
+    elif score_delta >= 5 or (ds_win and score_delta >= 0):
+        verdict = "PROMOTE"
+        reason = (
+            f"candidate beats control by +{score_delta:g}/30"
+            + (" and wins downstream build proof" if ds_win else "")
+            + " (verify 1 held-out task if this was the tuning task)"
+        )
+    elif 0 < score_delta < 5:
+        verdict = "SWAP-CHECK"
+        reason = f"narrow +{score_delta:g}/30 gap (< 5): re-grade with swapped labels before promoting"
+    elif score_delta < 0:
+        verdict = "ITERATE"
+        reason = f"candidate trails control by {score_delta:g}/30; fix root causes from defect autopsy and re-run ws-1"
+    else:
+        verdict = "TRIM / DROP"
+        reason = "tie with control (0 delta) and no downstream advantage; trim or drop skill"
+
+    payload = {
+        "skill": key_data.get("skill", ""),
+        "verdict": verdict,
+        "reason": reason,
+        "candidate": {
+            "score": c_score,
+            "lines": c_lines,
+            "bytes": telem_by_ws["ws-1"].get("bytes", 0),
+            "wall_sec": c_wall,
+            "total_tokens": c_tok,
+            "downstream": c_ds,
+            "rework": rework_map.get("ws-1"),
+        },
+        "control": {
+            "score": b_score,
+            "lines": b_lines,
+            "bytes": telem_by_ws["ws-2"].get("bytes", 0),
+            "wall_sec": b_wall,
+            "total_tokens": b_tok,
+            "downstream": b_ds,
+            "rework": rework_map.get("ws-2"),
+        },
+        "ratios": {
+            "score_delta": score_delta,
+            "line_ratio": line_ratio,
+            "wall_ratio": wall_ratio,
+            "token_ratio": token_ratio,
+            "cost_ratio": cost_ratio,
+        },
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"EVAL-REPORT: {verdict} ({key_data.get('skill') or 'skill'})")
+    print(f"  quality (/30): candidate={c_score:g} vs control={b_score:g} (delta {score_delta:+g})")
+    lr_s = f" ({line_ratio}x)" if line_ratio is not None else ""
+    print(f"  output lines:  candidate={c_lines} vs control={b_lines}{lr_s}")
+    if c_wall is not None and b_wall is not None:
+        wr_s = f" ({wall_ratio}x)" if wall_ratio is not None else ""
+        print(f"  upfront wall:  candidate={c_wall}s vs control={b_wall}s{wr_s}")
+    if c_tok is not None and b_tok is not None:
+        tr_s = f" ({token_ratio}x)" if token_ratio is not None else ""
+        print(f"  tokens used:   candidate={c_tok} vs control={b_tok}{tr_s}")
+    if c_ds is not None or b_ds is not None:
+        print(f"  downstream:    candidate={c_ds or 'n/a'} (rework={rework_map.get('ws-1', 'n/a')}) vs control={b_ds or 'n/a'} (rework={rework_map.get('ws-2', 'n/a')})")
+    print(f"  rationale:     {reason}")
+    return 0
+
+
+def cmd_unblind(args):
+    key_path = os.path.abspath(args.key)
+    if not os.path.isfile(key_path):
+        print(f"error: key file not found: {key_path}", file=sys.stderr)
+        return 2
+    data = json.load(open(key_path, encoding="utf-8"))
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"EVAL-UNBLIND: {data.get('blind_dir', '')}")
+    for sub_name, info in sorted(data.get("mapping", {}).items()):
+        t = data.get("telemetry", {}).get(sub_name, {})
+        print(f"  {sub_name} -> {info['workspace']} ({info['role']}) [{t.get('lines', 0)} lines, {t.get('files', 0)} files]")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description="Deterministic isolation, blinding, and unblinding for skill A/B evals")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_prep = sub.add_parser("prep", help="Create neutral candidate/control workspaces (ws-1, ws-2)")
+    p_prep.add_argument("--repo", required=True)
+    p_prep.add_argument("--out", required=True)
+    p_prep.add_argument("--skill", default="")
+    p_prep.add_argument("--strip-module", action="append", default=[])
+    p_prep.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Execute ws-1 and ws-2 via bin/run-model.sh and record metrics.json")
+    p_run.add_argument("--work", required=True)
+    p_run.add_argument("--prompt-1", default="")
+    p_run.add_argument("--prompt-2", default="")
+    p_run.add_argument("--only", choices=["ws-1", "ws-2"], default="")
+    grp = p_run.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--preset")
+    grp.add_argument("--cmd", dest="raw_cmd")
+    p_run.add_argument("--timeout", type=int, default=1800)
+    p_run.add_argument("--parallel", action="store_true")
+    p_run.add_argument("--no-worker-rules", action="store_true")
+    p_run.add_argument("--json", action="store_true")
+
+    p_blind = sub.add_parser("blind", help="Anonymize deliverables, scrub paths, and run leak check")
+    p_blind.add_argument("--ws1", required=True)
+    p_blind.add_argument("--ws2", required=True)
+    p_blind.add_argument("--rel", default="")
+    p_blind.add_argument("--out", required=True)
+    p_blind.add_argument("--labels", default="X,Y")
+    p_blind.add_argument("--skill", default="")
+    p_blind.add_argument("--strip-dir", action="append", default=[])
+    p_blind.add_argument("--exclude-file", action="append", default=[])
+    p_blind.add_argument("--json", action="store_true")
+
+    p_unb = sub.add_parser("unblind", help="Reveal submission mapping from key file")
+    p_unb.add_argument("--key", required=True)
+    p_unb.add_argument("--json", action="store_true")
+
+    p_rep = sub.add_parser("report", help="Combine blinded scores, metrics, and downstream proof into a verdict")
+    p_rep.add_argument("--key", required=True)
+    p_rep.add_argument("--score", action="append", required=True, help="Blinded score as LABEL=N (repeat twice)")
+    p_rep.add_argument("--metrics", default="")
+    p_rep.add_argument("--downstream", action="append", default=[], help="Downstream check as ws-1=pass|fail")
+    p_rep.add_argument("--rework", action="append", default=[], help="Downstream rework rounds as ws-1=N")
+    p_rep.add_argument("--json", action="store_true")
+
+    args = p.parse_args()
+    if args.cmd == "prep":
+        return cmd_prep(args)
+    if args.cmd == "run":
+        return cmd_run(args)
+    if args.cmd == "blind":
+        return cmd_blind(args)
+    if args.cmd == "report":
+        return cmd_report(args)
+    return cmd_unblind(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""
+contract-check — the cross-repo contract gate: EDD `API-N` items vs the real backend routes and
+the real frontend call sites. No model calls.
+
+Across two repos the typical defect is drift: the React code calls what the EDD says, the Laravel
+code serves something slightly different, and each repo's own review looks clean because each
+reviewer sees one side. This tool reads both sides.
+
+EDD format (outputs/edd.md):
+  #### API-2: POST /api/jobs/{job}/invites
+  **Owner:** backend · **Consumers:** frontend
+  Auth: `auth:sanctum` + `JobPolicy@update`.      ("Public" = no auth middleware required)
+
+Backend side — `--routes <repo>=<file>`: the JSON of `php artisan route:list --json` for that repo
+(Laravel). Each API-N owned by <repo> must have a route with the same path (parameters compared by
+position, names ignored) and the same method (`GET|HEAD` counts as GET). Every `auth:<guard>` token
+the EDD names must be in the route's middleware — as the alias (`auth:sanctum`) or as the resolved
+class (`Illuminate\\Auth\\Middleware\\Authenticate:sanctum`, what a fresh Laravel prints).
+
+Frontend side — `--consumer <repo>=<dir>`: for each API-N that lists <repo> as a consumer, the
+source under <dir> (*.ts, *.tsx, *.js, *.jsx, *.vue; not node_modules / build output / test files)
+must contain a call to the path. A leading `/api` is optional (clients often set it as baseURL),
+and a path parameter matches any segment (`${jobId}`, `:id`, `42`). The path must start a string
+literal or follow a `${BASE_URL}` interpolation; string concatenation (`'/invites/' + t`) is not
+recognised — write such calls as template literals, or check them by hand.
+
+Errors: MISSING ROUTE · METHOD MISMATCH · AUTH MISMATCH · NO CALL SITE · UNPARSED (an `API-N:`
+heading without `<METHOD> /path`) · UNCHECKED (routes or consumers were given, but none of them
+covers the item — a label typo must not pass silently). An `--only` id that is not in the EDD
+exits 2.
+
+Usage:
+  php artisan route:list --json > /tmp/routes.json          # in the backend repo
+  contract-check --edd docs/agora/<f>/outputs/edd.md --routes backend=/tmp/routes.json \
+                 --consumer frontend=../web [--only API-1,API-2] [--json]
+
+Exit: 0 ok · 2 usage / unreadable input · 3 a contract error.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+API_RE = re.compile(r"^#{2,5}\s+(API-\d+):\s*(GET|POST|PUT|PATCH|DELETE)\s+(\S+)", re.I)
+ITEM_RE = re.compile(r"^#{2,5}\s+(?:API|EV|DM|CFG)-\d+:")
+ANY_API_RE = re.compile(r"^#{2,5}\s+(API-\d+):\s*(.*)$")
+OWNER_RE = re.compile(r"\*\*Owner:\*\*\s*([A-Za-z0-9_.-]+)")
+CONSUMERS_RE = re.compile(r"\*\*Consumers:\*\*\s*([^·\n]+)")
+AUTH_TOKEN_RE = re.compile(r"\bauth:[A-Za-z0-9_-]+")
+SRC_EXT = (".ts", ".tsx", ".js", ".jsx", ".vue")
+SKIP_DIRS = {"node_modules", "dist", "build", ".next", "coverage", ".git", "__tests__", "__mocks__"}
+TEST_FILE_RE = re.compile(r"\.(test|spec)\.[jt]sx?$")
+
+
+def consumer_labels(text):
+    """`frontend, admin (reads it from GET /api/features)` → ['frontend', 'admin'].
+    The label is the first word of each comma item; notes after it are ignored."""
+    out = []
+    for item in text.split(","):
+        m = re.match(r"\s*`?([A-Za-z0-9_.-]+)", item)
+        if m and m.group(1).lower() != "none":
+            out.append(m.group(1))
+    return out
+
+
+def die(msg):
+    sys.stderr.write("contract-check: %s\n" % msg)
+    sys.exit(2)
+
+
+def norm(path):
+    p = path.strip().strip("`").lstrip("/").lower().rstrip("/")
+    return re.sub(r"\{[^}]*\}", "{}", p)
+
+
+def parse_edd(path):
+    if not os.path.isfile(path):
+        die("no such EDD: %s" % path)
+    items, cur, unparsed = {}, None, []
+    for line in open(path, encoding="utf-8", errors="replace").read().splitlines():
+        m = API_RE.match(line.strip())
+        if not m and ANY_API_RE.match(line.strip()):
+            u = ANY_API_RE.match(line.strip())
+            unparsed.append((u.group(1), u.group(2)))
+        if m:
+            cur = m.group(1)
+            items[cur] = {"method": m.group(2).upper(), "path": m.group(3).strip("`"), "owner": "",
+                          "consumers": [], "auth": [], "public": False}
+            continue
+        if ITEM_RE.match(line.strip()):
+            cur = None
+            continue
+        if line.startswith("## "):
+            cur = None
+            continue
+        if not cur:
+            continue
+        o = OWNER_RE.search(line)
+        if o:
+            items[cur]["owner"] = o.group(1)
+        c = CONSUMERS_RE.search(line)
+        if c:
+            items[cur]["consumers"] = consumer_labels(c.group(1))
+        if line.lstrip().lower().startswith("auth:"):
+            items[cur]["auth"] = AUTH_TOKEN_RE.findall(line)
+            items[cur]["public"] = "public" in line.lower()
+    return items, unparsed
+
+
+def load_routes(path):
+    try:
+        data = json.load(open(path))
+    except (OSError, ValueError) as exc:
+        die("cannot read route list %s (%s)" % (path, exc))
+    routes = []
+    for r in data if isinstance(data, list) else []:
+        methods = [m for m in str(r.get("method", "")).upper().split("|") if m and m != "HEAD"]
+        routes.append({"uri": r.get("uri", ""), "norm": norm(r.get("uri", "")), "methods": methods,
+                       "middleware": r.get("middleware") or []})
+    return routes
+
+
+def path_regex(path):
+    segs = [s for s in path.strip("/").split("/") if s]
+    if segs and segs[0].lower() == "api":
+        segs = segs[1:]
+    parts = []
+    for s in segs:
+        if s.startswith("{") and s.endswith("}"):
+            parts.append(r"[^/'\"`\s?]+")
+        else:
+            parts.append(re.escape(s))
+    body = "/".join(parts)
+    # The path must START a string (right after a quote or backtick) or follow a base-URL
+    # interpolation such as `${API_URL}` / `${baseUrl}`. Any other `${...}` before it is a path
+    # parameter of a LONGER path: `/invites/{token}` must not match inside `/jobs/${id}/invites/x`.
+    prefix = r"(?:['\"`]|\$\{[^}]*(?:url|base|api|host)[^}]*\})"
+    return re.compile(prefix + r"(?:/api)?/" + body + r"(?=['\"`?)]|$)", re.I)
+
+
+def scan(dirpath, rx):
+    for root, dirs, files in os.walk(dirpath):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for fn in sorted(files):
+            if not fn.endswith(SRC_EXT) or TEST_FILE_RE.search(fn):
+                continue
+            full = os.path.join(root, fn)
+            try:
+                for i, line in enumerate(open(full, encoding="utf-8", errors="replace"), 1):
+                    if rx.search(line):
+                        return "%s:%d" % (os.path.relpath(full, dirpath), i)
+            except OSError:
+                continue
+    return None
+
+
+def auth_satisfied(token, middleware):
+    """Does the route's middleware satisfy the EDD's `auth:<guard>`?
+
+    `php artisan route:list --json` reports middleware as written in the route file (`auth:sanctum`)
+    on some apps and as the RESOLVED class on others — a fresh laravel/laravel with install:api
+    prints `Illuminate\\Auth\\Middleware\\Authenticate:sanctum`. Both mean the same guard. A
+    different guard (`Authenticate:web`) does not satisfy `auth:sanctum`."""
+    guard = token.split(":", 1)[1] if ":" in token else ""
+    for m in middleware:
+        m = str(m)
+        if m == token:
+            return True
+        name, _, arg = m.partition(":")
+        if name.split("\\")[-1] in ("Authenticate", "auth") and arg == guard:
+            return True
+    return False
+
+
+def kv(items, flag):
+    out = {}
+    for it in items:
+        if "=" not in it:
+            die("%s expects <repo>=<path>, got %r" % (flag, it))
+        k, v = it.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description="EDD contract vs backend routes and frontend call sites.")
+    ap.add_argument("--edd", required=True)
+    ap.add_argument("--routes", action="append", default=[], metavar="REPO=ROUTES_JSON")
+    ap.add_argument("--consumer", action="append", default=[], metavar="REPO=SRC_DIR")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    items, unparsed = parse_edd(a.edd)
+    only = {x.strip() for x in a.only.split(",") if x.strip()}
+    unknown = sorted(only - set(items) - {u[0] for u in unparsed})
+    if unknown:
+        die("--only names ids that are not API items in the EDD: %s" % ", ".join(unknown))
+    if only:
+        items = {k: v for k, v in items.items() if k in only}
+        unparsed = [u for u in unparsed if u[0] in only]
+    routes = {repo: load_routes(p) for repo, p in kv(a.routes, "--routes").items()}
+    consumers = kv(a.consumer, "--consumer")
+    for repo, d in consumers.items():
+        if not os.path.isdir(d):
+            die("consumer dir for %s does not exist: %s" % (repo, d))
+
+    errors, report = [], []
+    for uid, rest in unparsed:
+        errors.append("UNPARSED: %s — heading %r must be `#### %s: <METHOD> /path`" % (uid, rest, uid))
+    for aid in sorted(items, key=lambda k: int(k.split("-")[1])):
+        it = items[aid]
+        line = {"id": aid, "method": it["method"], "path": it["path"], "backend": None, "consumers": {}}
+        if it["owner"] in routes:
+            want = norm(it["path"])
+            same_path = [r for r in routes[it["owner"]] if r["norm"] == want]
+            if not same_path:
+                errors.append("MISSING ROUTE: %s %s %s — no route in %s has this path"
+                              % (aid, it["method"], it["path"], it["owner"]))
+            else:
+                match = [r for r in same_path if it["method"] in r["methods"]]
+                if not match:
+                    errors.append("METHOD MISMATCH: %s — EDD says %s, %s serves %s %s"
+                                  % (aid, it["method"], it["owner"], "|".join(same_path[0]["methods"]), same_path[0]["uri"]))
+                else:
+                    r = match[0]
+                    missing = [t for t in it["auth"] if not auth_satisfied(t, r["middleware"])]
+                    if missing:
+                        errors.append("AUTH MISMATCH: %s — EDD requires %s, route %s has middleware %s"
+                                      % (aid, ", ".join(missing), r["uri"], ", ".join(r["middleware"]) or "none"))
+                    line["backend"] = "%s: %s %s [%s]" % (it["owner"], it["method"], r["uri"],
+                                                          ", ".join(r["middleware"]))
+        for repo, d in consumers.items():
+            if repo not in it["consumers"]:
+                continue
+            hit = scan(d, path_regex(it["path"]))
+            if hit:
+                line["consumers"][repo] = hit
+            else:
+                errors.append("NO CALL SITE: %s %s %s — %s lists %s as a consumer, but no source file "
+                              "under %s calls it" % (aid, it["method"], it["path"], "the EDD", repo, d))
+        checked = line["backend"] is not None or line["consumers"]
+        failed_here = any(e.split(":", 1)[1].strip().startswith(aid + " ") for e in errors)
+        if (routes or consumers) and not checked and not failed_here:
+            errors.append("UNCHECKED: %s — owner %r has no --routes, and no --consumer repo is one of its "
+                          "consumers %s; nothing verified it" % (aid, it["owner"], it["consumers"]))
+        report.append(line)
+
+    if a.json:
+        print(json.dumps({"items": report, "errors": errors}, indent=2))
+    else:
+        print("contract-check — %d item(s)" % len(report))
+        for r in report:
+            parts = []
+            if r["backend"]:
+                parts.append(r["backend"])
+            parts += ["%s: %s" % (k, v) for k, v in r["consumers"].items()]
+            print("  %s %s %s — %s" % (r["id"], r["method"], r["path"], " · ".join(parts) or "(not checked)"))
+        for e in errors:
+            print("  %s" % e)
+        print("RESULT: %s" % ("FAIL — %d error(s) (exit 3)" % len(errors) if errors else "OK (exit 0)"))
+    return 3 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

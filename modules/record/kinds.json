@@ -1,0 +1,76 @@
+{
+  "_comment": "Record kinds for `record add`. Each kind: id prefix, when to write it, required and optional fields. `record kinds` and `record schema <kind>` print this file. Context fields (ts, session_id, run_id, repo, worktree, branch, feature, agent) are filled in by the tool.",
+  "kinds": {
+    "decision": {
+      "prefix": "DEC",
+      "when": "You chose between options in a way that changes what gets built, or the user decided something. Write it right after the choice.",
+      "required": ["what", "why"],
+      "optional": ["options", "evidence", "decided_by", "replaces"],
+      "example": "record add decision --what \"Use a SubagentStart hook, not PreToolUse\" --why \"auto mode refuses a PreToolUse hook that changes the input\" --decided_by user"
+    },
+    "evidence": {
+      "prefix": "PRF",
+      "when": "You ran something that proves or disproves a claim: a test run, a probe, a drive of the app, a number check. Write it after the run, pass or fail.",
+      "required": ["claim", "result"],
+      "optional": ["level", "command", "path", "refs", "story", "ac", "replaces"],
+      "values": {"result": ["pass", "fail"], "level": ["L4", "L5"]},
+      "example": "record add evidence --claim \"SubagentStart injects the rules once\" --result pass --level L4 --command \"tests/probe-worker-hook.sh --mode auto\" --path /tmp/probe.log --copy"
+    },
+    "fact": {
+      "prefix": "FCT",
+      "when": "You established a fact about the code that others will rely on (a CF-N in a code-facts file). Cite file:line.",
+      "required": ["text", "cite"],
+      "optional": ["ref", "level", "replaces"],
+      "values": {"level": ["L1", "L2", "L3", "L4", "L5"]}
+    },
+    "finding": {
+      "prefix": "FND",
+      "when": "A review round ended: one record per finding whose status changed.",
+      "required": ["ref", "status", "text"],
+      "optional": ["severity", "round", "reviewer", "artifact", "replaces"]
+    },
+    "question": {
+      "prefix": "QST",
+      "when": "A question was raised for the user or the PM, or one was answered.",
+      "required": ["ref", "status", "text"],
+      "optional": ["answer", "answered_by", "replaces"],
+      "values": {"status": ["open", "answered", "my-call", "dropped"]}
+    },
+    "amendment": {
+      "prefix": "AMD",
+      "when": "A signed-off artifact changed.",
+      "required": ["artifact", "change", "why"],
+      "optional": ["signed_off_by", "replaces"]
+    },
+    "lesson": {
+      "prefix": "LSN",
+      "when": "Something went wrong or was corrected, and a skill or rule should change so it does not happen again.",
+      "required": ["text"],
+      "optional": ["applies_to", "replaces"]
+    },
+    "step": {
+      "prefix": "STP",
+      "when": "A unit of work ended (written by progress tooling, not by hand).",
+      "required": ["task", "status"],
+      "optional": ["summary", "replaces"]
+    },
+    "call": {
+      "prefix": "CAL",
+      "when": "A model call ended (written by dispatch tooling, not by hand).",
+      "required": ["preset"],
+      "optional": ["account", "duration_s", "exit", "prompt_bytes", "output_bytes", "replaces"]
+    },
+    "digest": {
+      "prefix": "DIG",
+      "when": "A session digest was written (written by the session-digest skill).",
+      "required": ["of_session", "path"],
+      "optional": ["summary", "upto", "replaces"]
+    },
+    "note": {
+      "prefix": "NTE",
+      "when": "Anything worth keeping that fits no other kind.",
+      "required": ["text"],
+      "optional": ["replaces"]
+    }
+  }
+}

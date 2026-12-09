@@ -1,0 +1,13 @@
+# Local dashboard for eureka live progress. Start it with `progress ui up`, which sets the two
+# variables below. The port is bound to 127.0.0.1 only, and the data folder is mounted read-only.
+name: eureka-progress
+services:
+  server:
+    build: .
+    image: eureka-progress:local
+    container_name: eureka-progress
+    ports:
+      - "127.0.0.1:${EUREKA_PROGRESS_PORT:-47821}:47821"
+    volumes:
+      - "${EUREKA_PROGRESS_DIR:?set EUREKA_PROGRESS_DIR}:/data:ro"
+    restart: unless-stopped

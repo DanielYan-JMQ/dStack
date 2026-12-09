@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""build-context — assemble the injected project-context block for an agora stage worker.
+
+Reads the project rules dir (agora.json.project_rules_dir) and prints a labeled Markdown block to
+stdout, so the orchestrator can inline it into a worker's prompt. Modes (combine as needed):
+
+  --standards        top-level *.md (excl. discovery/ and tech-design/) -> "## Project Coding Standards"
+  --codebase-scan    tech-design/codebase_scan.md                       -> "## Codebase Scan Guide"
+  --discovery-menu   discovery/*.md as an INDEX (read on demand)        -> "## Project Architecture & Discovery (menu)"
+  --discovery-full   discovery/*.md inlined                             -> "## Project Architecture & Discovery"
+
+Per-repo libraries (prd suite, several repos): `--repo LABEL` (repeatable) also adds
+`<rules-dir>/repos/<LABEL>/*.md` as "## Project Coding Standards — <LABEL>" (with --standards) and
+`<rules-dir>/repos/<LABEL>/codebase_scan.md` as "## Codebase Scan Guide — <LABEL>" (with
+--codebase-scan). A Laravel step then gets the Laravel rules and a React step the React rules. The
+top-level library never includes `repos/` on its own.
+
+Resolves `@include /abs/path.md` directives. Prints nothing (exit 0) when a requested source is
+empty/missing. `README.md` files are skipped (they document the library, not the standards).
+
+Usage:
+  build-context --rules-dir <dir> [--standards] [--codebase-scan] [--discovery-menu] [--discovery-full] [--repo LABEL]...
+"""
+import argparse
+import glob
+import os
+import sys
+
+
+def _resolve_includes(text: str) -> str:
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("@include "):
+            p = s[len("@include "):].strip()
+            if os.path.isfile(p):
+                try:
+                    out.append(open(p, encoding="utf-8", errors="replace").read().rstrip())
+                except OSError:
+                    out.append(f"<!-- @include {p} — unreadable -->")
+            else:
+                out.append(f"<!-- @include {p} — file not found -->")
+        else:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def _read(fp: str) -> str:
+    try:
+        return _resolve_includes(open(fp, encoding="utf-8", errors="replace").read())
+    except OSError:
+        return ""
+
+
+def _md_in(dir_path: str) -> list:
+    if not os.path.isdir(dir_path):
+        return []
+    files = sorted(glob.glob(os.path.join(dir_path, "*.md")))
+    return [f for f in files if os.path.basename(f).lower() != "readme.md"]
+
+
+def _first_heading(text: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            return s.lstrip("#").strip()
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:80]
+    return ""
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--rules-dir", required=True)
+    ap.add_argument("--standards", action="store_true")
+    ap.add_argument("--codebase-scan", action="store_true")
+    ap.add_argument("--discovery-menu", action="store_true")
+    ap.add_argument("--discovery-full", action="store_true")
+    ap.add_argument("--repo", action="append", default=[], help="add repos/<LABEL>/ (repeatable)")
+    a = ap.parse_args()
+
+    rd = os.path.abspath(a.rules_dir)
+    blocks = []
+
+    if a.standards:
+        secs = []
+        for fp in _md_in(rd):
+            c = _read(fp)
+            if c:
+                secs.append(f"### {os.path.basename(fp)}\n\n{c}")
+        if secs:
+            blocks.append("## Project Coding Standards\n\n" + "\n\n---\n\n".join(secs))
+
+    if a.standards:
+        for label in a.repo:
+            secs = []
+            for fp in _md_in(os.path.join(rd, "repos", label)):
+                if os.path.basename(fp).lower() == "codebase_scan.md":
+                    continue
+                c = _read(fp)
+                if c:
+                    secs.append(f"### {label}/{os.path.basename(fp)}\n\n{c}")
+            if secs:
+                blocks.append(f"## Project Coding Standards — {label}\n\n" + "\n\n---\n\n".join(secs))
+
+    if a.codebase_scan:
+        fp = os.path.join(rd, "tech-design", "codebase_scan.md")
+        c = _read(fp) if os.path.isfile(fp) else ""
+        if c:
+            blocks.append("## Codebase Scan Guide\n\n" + c)
+        for label in a.repo:
+            fp = os.path.join(rd, "repos", label, "codebase_scan.md")
+            c = _read(fp) if os.path.isfile(fp) else ""
+            if c:
+                blocks.append(f"## Codebase Scan Guide — {label}\n\n" + c)
+
+    disc_files = _md_in(os.path.join(rd, "discovery"))
+
+    if a.discovery_menu and disc_files:
+        lines = ["## Project Architecture & Discovery (menu — read these files on demand)", ""]
+        for fp in disc_files:
+            lines.append(f"- `{fp}` — {_first_heading(_read(fp)) or os.path.basename(fp)}")
+        blocks.append("\n".join(lines))
+
+    if a.discovery_full and disc_files:
+        secs = []
+        for fp in disc_files:
+            c = _read(fp)
+            if c:
+                secs.append(f"### {os.path.basename(fp)}\n\n{c}")
+        if secs:
+            blocks.append("## Project Architecture & Discovery\n\n" + "\n\n---\n\n".join(secs))
+
+    out = "\n\n---\n\n".join(blocks)
+    if out:
+        sys.stdout.write(out + "\n")
+
+
+if __name__ == "__main__":
+    main()

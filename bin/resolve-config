@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""
+resolve-config — resolve an agora feature's effective configuration.
+
+Three levels, highest priority first:
+
+    1. task     docs/agora/<feature>/agora.json      (per-feature overrides)
+    2. project  docs/agora/agora.project.json        (project-wide defaults, /eureka:setup)
+    3. default  the SKILL_DEFAULTS table below       (the plugin's built-in fallback)
+
+For each key the first level that supplies a *set* value wins. A value counts as unset when it
+is absent, null, "" (strings) or [] (lists) — so a scaffolded `agora.json` can ship every key
+present-but-empty and still inherit. Note `0` and `false` count as SET, so `max_rounds: 0` is
+honoured rather than silently replaced.
+
+This file is the single source of truth for the defaults: the stage skills call this instead of
+restating "default codex" in prose, so the defaults cannot drift between SKILL.md files.
+
+"suite" marks the skill family that owns the feature ("sdd" for the spec-driven v2 suite; absent
+= v1) and is task-only, never inherited.
+
+Usage:
+  resolve-config --feature-dir docs/agora/my-feature            # JSON to stdout
+  resolve-config --feature-dir ... --explain                    # table: value + which level won
+  resolve-config --feature-dir ... --shell                      # eval-able KEY='value' lines
+  resolve-config --feature-dir ... --validate                   # + enforce agent A is a Claude preset
+  resolve-config --defaults                                     # print the built-in defaults
+  resolve-config --feature-dir ... --stage edd --explain        # + the per-stage overrides (prd)
+
+prd suite ("suite": "prd"): extra defaults from SUITE_DEFAULTS apply to that suite ONLY, so SDD and
+classic features never see them. Dict-valued keys (`jira`, `confluence`) merge per sub-key —
+default < project < task, an empty sub-value inherits — and report source `merged` when two levels
+contributed. `stages` maps a stage name to overrides of agent_a_cmd / agent_b_cmd / agent_c_cmd /
+max_rounds; `--stage NAME` applies them (task stages beat project stages) and reports the source as
+`task:stages.NAME` / `project:stages.NAME`. --validate then also checks the overridden agent A and
+that `commit_mode` is one of auto / ask / off.
+
+Exit codes: 0 ok · 2 usage/missing file · 4 validation failed (agent A not a Claude variant).
+"""
+import argparse
+import json
+import os
+import sys
+
+# --- the single source of truth for skill-level defaults -------------------------------------
+SKILL_DEFAULTS = {
+    "agent_a_cmd": "claude-opus-write",   # author/implementer — MUST resolve to a Claude preset
+    "agent_b_cmd": "codex",               # reviewer B
+    "agent_c_cmd": "claude-sonnet",       # reviewer C (3-agent stages) — must be able to READ the repo
+    "project_dir": "",                    # single repo to act on ("" = current git root)
+    "repos": [],                          # multi-repo working set; when non-empty it wins over project_dir
+    "project_rules_dir": "docs/agora/context",
+    "git_base_ref": "main",              # diff base for implement/verify; set the real branch per project
+    "max_rounds": 5,
+}
+
+# Suite-specific defaults: applied ONLY when the feature's (task-only) "suite" matches, so adding a
+# suite can never change the resolved config of a feature in another suite.
+SUITE_DEFAULTS = {
+    # The fix suite is deliberately lean: one skill, five phases, review only at the
+    # plan (one pass) and the diff (B + C). No extra keys — it uses the shared cascade.
+    "fix": {},
+    "prd": {
+        "commit_mode": "auto",        # auto | ask | off — the step commit after both reviewers approve
+        "feature_branch": "",         # "" = feature/<feature>, the same name in every repo
+        "jira": {},                   # {project_key, epic_key, cloud_id} — merged per sub-key
+        "confluence": {},             # {space_key, parent_page_id} — merged per sub-key
+        "stages": {},                 # {"<stage>": {"agent_c_cmd": "..."}} — applied by --stage
+    },
+}
+MERGED_DICT_KEYS = {"jira", "confluence"}
+STAGE_OVERRIDABLE = ("agent_a_cmd", "agent_b_cmd", "agent_c_cmd", "max_rounds")
+COMMIT_MODES = ("auto", "ask", "off")
+
+# Keys that are meaningful only for one feature and must never be inherited from project level.
+TASK_ONLY_KEYS = {"feature", "stage", "suite", "verify_cycles"}
+
+PROJECT_CONFIG_NAME = "agora.project.json"
+
+
+def is_set(value) -> bool:
+    """Unset = absent / null / empty string / empty list. 0 and False are SET."""
+    if value is None:
+        return False
+    if isinstance(value, str) and value.strip() == "":
+        return False
+    if isinstance(value, (list, dict)) and len(value) == 0:
+        return False
+    return True
+
+
+def load_json(path: str, what: str):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except json.JSONDecodeError as exc:
+        sys.stderr.write("resolve-config: %s is not valid JSON (%s): %s\n" % (what, exc, path))
+        sys.exit(2)
+    if not isinstance(data, dict):
+        sys.stderr.write("resolve-config: %s must be a JSON object: %s\n" % (what, path))
+        sys.exit(2)
+    return data
+
+
+def is_claude_preset(name: str, presets_path: str) -> bool:
+    """A resolved agent A must be a Claude variant. Look it up in presets.json; fall back to a
+    substring check for a raw command that was written instead of a preset name."""
+    presets = load_json(presets_path, "presets.json") or {}
+    entry = presets.get("presets", {}).get(name)
+    if entry is not None:
+        return bool(entry.get("claude"))
+    return "claude" in name
+
+
+def dispatch_mode(name: str, presets_path: str) -> str:
+    """How a role's model runs.
+
+    native:<opus|sonnet|inherit>  a Claude preset on the SESSION account and profile — dispatch a
+                                  native Claude subagent (Agent tool) with that model hint. Cheaper
+                                  and faster than a headless `claude -p`, and it keeps tool access.
+    cli                           anything else (codex, antigravity, another account or an explicit
+                                  profile such as claude-personal-* / claude-work-*) — a wrapper
+                                  subagent runs `run-model.sh --preset <name>`.
+    """
+    presets = (load_json(presets_path, "presets.json") or {}).get("presets", {})
+    entry = presets.get(name)
+    if entry is None or not entry.get("claude"):
+        return "cli"
+    cmd = entry.get("cmd", "")
+    if "CLAUDE_CONFIG_DIR" in cmd or "env -u" in cmd:
+        return "cli"
+    if "opus" in cmd:
+        return "native:opus"
+    if "sonnet" in cmd:
+        return "native:sonnet"
+    if "haiku" in cmd:
+        return "native:haiku"
+    return "native:inherit"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--feature-dir", help="docs/agora/<feature> (the task level)")
+    ap.add_argument("--project-config", help="override the project config path")
+    ap.add_argument("--presets", help="override presets.json path")
+    ap.add_argument("--explain", action="store_true", help="table of value + winning level")
+    ap.add_argument("--shell", action="store_true", help="emit eval-able KEY='value' lines")
+    ap.add_argument("--validate", action="store_true", help="enforce agent A is a Claude preset")
+    ap.add_argument("--defaults", action="store_true", help="print built-in defaults and exit")
+    ap.add_argument("--stage", help="apply the `stages` override map for this stage (prd suite)")
+    ap.add_argument("--dispatch", action="store_true",
+                    help="add a `dispatch` block: how each role runs (native:<model> | cli)")
+    ap.add_argument("--allow-missing-task", action="store_true",
+                    help="tolerate a missing feature agora.json (project+default only)")
+    args = ap.parse_args()
+
+    if args.defaults:
+        print(json.dumps(SKILL_DEFAULTS, indent=2))
+        return 0
+
+    if not args.feature_dir:
+        sys.stderr.write("resolve-config: --feature-dir is required (or use --defaults)\n")
+        return 2
+
+    feature_dir = os.path.abspath(args.feature_dir)
+    task_path = os.path.join(feature_dir, "agora.json")
+    task = load_json(task_path, "feature agora.json")
+    if task is None:
+        if not args.allow_missing_task:
+            sys.stderr.write("resolve-config: no agora.json in %s (run /eureka:init first)\n" % feature_dir)
+            return 2
+        task = {}
+
+    # Project config lives beside the feature directories: docs/agora/agora.project.json
+    project_path = args.project_config or os.path.join(os.path.dirname(feature_dir), PROJECT_CONFIG_NAME)
+    project = load_json(project_path, "project config") or {}
+
+    # Guard: task-only keys in the project config are meaningless and would be confusing.
+    ignored = sorted(k for k in project if k in TASK_ONLY_KEYS)
+
+    resolved = {}
+    sources = {}
+    for key, fallback in SKILL_DEFAULTS.items():
+        if is_set(task.get(key)):
+            resolved[key], sources[key] = task[key], "task"
+        elif is_set(project.get(key)):
+            resolved[key], sources[key] = project[key], "project"
+        else:
+            resolved[key], sources[key] = fallback, "default"
+
+    # Carry task-only keys through untouched (they are not part of the cascade).
+    for key in TASK_ONLY_KEYS:
+        if key in task:
+            resolved[key] = task[key]
+            sources[key] = "task"
+
+    # Suite-specific keys (only for the feature's own suite).
+    suite_keys = []
+    for key, fallback in SUITE_DEFAULTS.get(task.get("suite"), {}).items():
+        suite_keys.append(key)
+        if key in MERGED_DICT_KEYS or key == "stages":
+            merged, contributors = dict(fallback), []
+            for level, cfg in (("project", project), ("task", task)):
+                val = cfg.get(key)
+                if not isinstance(val, dict) or not is_set(val):
+                    continue
+                if key == "stages":
+                    for st, ov in val.items():
+                        if isinstance(ov, dict):
+                            merged.setdefault(st, {}).update({k: v for k, v in ov.items() if is_set(v)})
+                    contributors.append(level)
+                else:
+                    subs = {k: v for k, v in val.items() if is_set(v)}
+                    if subs:
+                        merged.update(subs)
+                        contributors.append(level)
+            resolved[key] = merged
+            sources[key] = ("merged" if len(contributors) > 1 else
+                            contributors[0] if contributors else "default")
+        elif is_set(task.get(key)):
+            resolved[key], sources[key] = task[key], "task"
+        elif is_set(project.get(key)):
+            resolved[key], sources[key] = project[key], "project"
+        else:
+            resolved[key], sources[key] = fallback, "default"
+
+    # --stage: per-stage overrides (task stages beat project stages; both beat the flat value).
+    if args.stage:
+        for level, cfg in (("project", project), ("task", task)):
+            ov = (cfg.get("stages") or {}).get(args.stage)
+            if not isinstance(ov, dict):
+                continue
+            for k, v in ov.items():
+                if k not in STAGE_OVERRIDABLE:
+                    sys.stderr.write("resolve-config: stages.%s.%s (%s level) is not overridable per "
+                                     "stage — only %s; ignored\n"
+                                     % (args.stage, k, level, ", ".join(STAGE_OVERRIDABLE)))
+                    continue
+                if is_set(v):
+                    resolved[k], sources[k] = v, "%s:stages.%s" % (level, args.stage)
+
+    # Normalise the working set: a repos[] entry with an empty/missing base_ref falls back to the
+    # RESOLVED git_base_ref. Consumers read the normalised list and never re-implement this rule.
+    if isinstance(resolved.get("repos"), list):
+        for entry in resolved["repos"]:
+            if isinstance(entry, dict) and not is_set(entry.get("base_ref")):
+                entry["base_ref"] = resolved["git_base_ref"]
+
+    exit_code = 0
+    presets_path = args.presets or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "presets.json")
+    if args.dispatch:
+        resolved["dispatch"] = {r: dispatch_mode(str(resolved["agent_%s_cmd" % r]), presets_path)
+                                for r in ("a", "b", "c")}
+        sources["dispatch"] = "derived"
+        suite_keys = suite_keys + ["dispatch"]
+    if args.validate:
+        if not is_claude_preset(str(resolved["agent_a_cmd"]), presets_path):
+            sys.stderr.write(
+                "resolve-config: agent A must be a Claude variant, but agent_a_cmd resolved to "
+                "'%s' (from the %s level)\n" % (resolved["agent_a_cmd"], sources["agent_a_cmd"]))
+            exit_code = 4
+        if "commit_mode" in resolved and resolved["commit_mode"] not in COMMIT_MODES:
+            sys.stderr.write("resolve-config: commit_mode must be one of %s, got %r (from the %s level)\n"
+                             % (" / ".join(COMMIT_MODES), resolved["commit_mode"], sources["commit_mode"]))
+            exit_code = 4
+
+    if args.explain:
+        print("feature dir : %s" % feature_dir)
+        print("project cfg : %s" % (project_path if os.path.isfile(project_path) else project_path + "  (absent)"))
+        if args.stage:
+            print("for stage   : %s (stages overrides applied)" % args.stage)
+        print()
+        print("%-20s %-28s %s" % ("key", "value", "source"))
+        print("%-20s %-28s %s" % ("-" * 20, "-" * 28, "-" * 8))
+        for key in list(SKILL_DEFAULTS) + suite_keys + [k for k in TASK_ONLY_KEYS if k in resolved]:
+            value = resolved[key]
+            shown = json.dumps(value) if not isinstance(value, str) else (value or '""')
+            print("%-20s %-28s %s" % (key, shown, sources[key]))
+        if ignored:
+            print("\nignored in project config (task-only keys): %s" % ", ".join(ignored))
+    elif args.shell:
+        for key, value in resolved.items():
+            if isinstance(value, (list, dict)):
+                text = json.dumps(value)
+            elif isinstance(value, bool):
+                text = "true" if value else "false"
+            else:
+                text = str(value)
+            print("%s='%s'" % (key.upper(), text.replace("'", "'\\''")))
+    else:
+        print(json.dumps(resolved, indent=2))
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

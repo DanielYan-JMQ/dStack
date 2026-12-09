@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""
+progress — report live progress of a long eureka run, and read it back.
+
+Skills and agents write events with one short command. The local dashboard
+(`progress ui up`, http://127.0.0.1:47821) shows every run live. Protocol:
+modules/progress/PROTOCOL.md. A write NEVER fails the caller: on any error it
+prints a warning to stderr and exits 0.
+
+Which run: --run ID, else $EUREKA_RUN_ID, else the run bound to this Claude
+session ($CLAUDE_CODE_SESSION_ID). `run start` binds the session, so later calls
+from the same tab (and its in-process subagents) need no run id.
+
+Write:
+  progress run start "<title>" [--skill S] [--key PROJ-123] [--tab LABEL] [--no-bind]
+                                    # prints the run id; --tab defaults to $EUREKA_TAB;
+                                    # ends the tab's open run first, unless --no-bind
+  progress run end [--status done|failed|cancelled|paused] [--summary TEXT]
+  progress start  <task> ["<title>"] [--kind stage|round|step|agent|check] [--expect SECONDS]
+                  [--model M] [--account A]
+  progress update <task> [--done N] [--total M] [--unit U] [--note TEXT]   # alias: step
+  progress end    <task> [--status done|failed|skipped|stuck] [--summary TEXT] [--output PATH]...
+  progress wait   [--on user|rate_limit|lock|ci] [--reason TEXT] [--task T]
+  progress resume [--task T]
+  progress metric <name> <value> [--task T]
+  progress log    "<message>" [--level info|warn|error] [--task T]
+  progress artifact <path> [--label TEXT] [--task T]
+  progress heartbeat [--task T]
+  progress emit '<json data>' --type TYPE [--task T]    # any event type, for other tools
+  progress hook                                         # Claude Code hook: payload on stdin
+
+Read:
+  progress current                 # the resolved run id (empty when none)
+  progress ls [--all] [--json]     # runs, newest first; active only unless --all
+  progress status [RUN] [--json]   # one run's tree (default: the resolved run)
+  progress check  [RUN] [--open] [--json]
+                                   # lint a run's event log for integration mistakes; exit 1
+                                   # on errors. --open: the run may still be going
+
+Dashboard:
+  progress ui up|down|url|logs     # docker compose for the local server
+  progress prune [--days 30]       # delete ended runs older than N days
+
+Task ids are paths: "edd", "edd/r2", "edd/r2/review-c". A parent is implied by
+the path, so start the parent first only when you want its own title.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+MODULE = os.path.join(ROOT, "modules", "progress")
+sys.path.insert(0, MODULE)
+import progress_core as pc  # noqa: E402
+
+PORT = os.environ.get("EUREKA_PROGRESS_PORT", "47821")
+HB_THROTTLE_S = 15
+
+
+def opts(args, flags, multi=()):
+    """Split args into positionals and --flag values. `flags` maps name -> takes_value."""
+    pos, out = [], {m: [] for m in multi}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--") and a[2:] in flags:
+            name = a[2:]
+            if flags[name]:
+                if i + 1 >= len(args):
+                    raise ValueError("%s needs a value" % a)
+                val = args[i + 1]
+                i += 1
+            else:
+                val = True
+            if name in multi:
+                out[name].append(val)
+            else:
+                out[name] = val
+        else:
+            pos.append(a)
+        i += 1
+    return pos, out
+
+
+def session():
+    return os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+
+def who():
+    return os.environ.get("EUREKA_AGENT") or None
+
+
+def need_run(o):
+    run = pc.resolve_run(o.get("run"))
+    if not run:
+        raise LookupError("no run: pass --run, set EUREKA_RUN_ID, or call `progress run start` first")
+    return run
+
+
+def emit(o, etype, task=None, data=None):
+    run = need_run(o)
+    return pc.write_event(run, etype, task=task or o.get("task") or os.environ.get("EUREKA_TASK"),
+                          data=data, by=who(), session=session(), pid=os.getppid())
+
+
+def git(*args):
+    try:
+        return subprocess.run(["git"] + list(args), capture_output=True, text=True,
+                              timeout=3).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# ---------------------------------------------------------------- write commands
+
+def cmd_run(args):
+    if not args or args[0] not in ("start", "end"):
+        raise ValueError("usage: progress run start|end …")
+    if args[0] == "start":
+        pos, o = opts(args[1:], {"skill": True, "key": True, "tab": True, "no-bind": False, "run": True})
+        title = " ".join(pos) or o.get("key") or o.get("skill") or "run"
+        run = o.get("run") or pc.new_run_id(o.get("key") or o.get("skill") or title)
+        old = None if o.get("no-bind") else pc.bound_run(session())
+        try:
+            if (old and old != run and os.path.isfile(os.path.join(pc.run_dir(old), "events.jsonl"))
+                    and not pc.load_run(old).end):
+                # One active run per tab: a new task ends the tab's open run, so a forgotten
+                # `run end` never leaves a row running forever.
+                pc.write_event(old, "run.end", data={"status": "done",
+                                                     "summary": "Superseded by a new task: " + title},
+                               by=who(), session=session(), pid=os.getppid())
+        except Exception as e:  # the new run must start even when the old one cannot be read
+            print("progress: could not end the open run %s: %s" % (old, e), file=sys.stderr)
+        top = git("rev-parse", "--show-toplevel")
+        pc.write_event(run, "run.start", data={
+            "title": title, "skill": o.get("skill"), "key": o.get("key"), "cwd": os.getcwd(),
+            "repo": os.path.basename(top) if top else None,
+            "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+            "tab": o.get("tab") or os.environ.get("EUREKA_TAB")},
+            by=who(), session=session(), pid=os.getppid())
+        if not o.get("no-bind"):
+            pc.bind_session(session(), run)
+        print(run)
+        return
+    pos, o = opts(args[1:], {"status": True, "summary": True, "run": True})
+    status = o.get("status", "done")
+    if status not in pc.RUN_STATUSES:
+        raise ValueError("--status must be one of %s" % ", ".join(pc.RUN_STATUSES))
+    run = need_run(o)
+    emit(o, "run.end", data={"status": status, "summary": o.get("summary")})
+    pc.unbind_session(session(), run)
+
+
+def cmd_start(args):
+    pos, o = opts(args, {"kind": True, "expect": True, "model": True, "account": True, "run": True})
+    if not pos:
+        raise ValueError("usage: progress start <task> [title]")
+    data = {"title": " ".join(pos[1:]) or pos[0].rsplit("/", 1)[-1]}
+    for k in ("kind", "model", "account"):
+        if o.get(k):
+            data[k] = o[k]
+    if o.get("expect"):
+        data["expect_s"] = int(float(o["expect"]))
+    emit(o, "task.start", task=pos[0], data=data)
+
+
+def cmd_update(args):
+    pos, o = opts(args, {"done": True, "total": True, "unit": True, "note": True, "run": True})
+    if not pos:
+        raise ValueError("usage: progress update <task> [--done N --total M]")
+    data = {}
+    for k in ("done", "total"):
+        if o.get(k) is not None:
+            data[k] = float(o[k]) if "." in o[k] else int(o[k])
+    for k in ("unit", "note"):
+        if o.get(k):
+            data[k] = o[k]
+    emit(o, "task.progress", task=pos[0], data=data)
+
+
+def cmd_end(args):
+    pos, o = opts(args, {"status": True, "summary": True, "output": True, "run": True}, multi=("output",))
+    if not pos:
+        raise ValueError("usage: progress end <task> [--status done]")
+    status = o.get("status", "done")
+    if status not in pc.TASK_END_STATUSES:
+        raise ValueError("--status must be one of %s" % ", ".join(pc.TASK_END_STATUSES))
+    emit(o, "task.end", task=pos[0], data={"status": status, "summary": o.get("summary"),
+                                          "outputs": o["output"]})
+
+
+def cmd_wait(args):
+    pos, o = opts(args, {"on": True, "reason": True, "task": True, "run": True})
+    emit(o, "wait", data={"on": o.get("on", "user"), "reason": o.get("reason") or " ".join(pos) or None})
+
+
+def cmd_resume(args):
+    pos, o = opts(args, {"task": True, "run": True})
+    emit(o, "resume", data={})
+
+
+def cmd_metric(args):
+    pos, o = opts(args, {"task": True, "run": True})
+    if len(pos) != 2:
+        raise ValueError("usage: progress metric <name> <value>")
+    val = pos[1]
+    try:
+        val = float(val) if "." in val else int(val)
+    except ValueError:
+        pass
+    emit(o, "metric", data={"name": pos[0], "value": val})
+
+
+def cmd_log(args):
+    pos, o = opts(args, {"level": True, "task": True, "run": True})
+    emit(o, "log", data={"level": o.get("level", "info"), "msg": " ".join(pos)})
+
+
+def cmd_artifact(args):
+    pos, o = opts(args, {"label": True, "task": True, "run": True})
+    if not pos:
+        raise ValueError("usage: progress artifact <path>")
+    path = os.path.abspath(pos[0])
+    emit(o, "artifact", data={"path": path, "label": o.get("label") or os.path.basename(path)})
+
+
+def cmd_heartbeat(args):
+    pos, o = opts(args, {"task": True, "run": True})
+    emit(o, "heartbeat", data={})
+
+
+def cmd_emit(args):
+    pos, o = opts(args, {"type": True, "task": True, "run": True})
+    if not o.get("type"):
+        raise ValueError("usage: progress emit '<json>' --type TYPE")
+    data = json.loads(pos[0]) if pos else {}
+    if not isinstance(data, dict):
+        raise ValueError("emit data must be a JSON object")
+    emit(o, o["type"], data=data)
+
+
+def cmd_hook(args):
+    """Claude Code hook. Heartbeat on tool use; wait/resume for the bound session's turn."""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return
+    sid = payload.get("session_id") or ""
+    event = payload.get("hook_event_name", "")
+    bound = pc.bound_run(sid)
+    run = os.environ.get("EUREKA_RUN_ID") or bound
+    if not run:
+        return
+    task = os.environ.get("EUREKA_TASK")
+    hb = pc.session_marker(sid or "env-" + run, "hb")
+    wait = pc.session_marker(sid or "env-" + run, "wait")
+
+    def write(etype, data=None, t=None):
+        pc.write_event(run, etype, task=t, data=data, by=who(), session=sid or None, pid=os.getppid())
+
+    def touch(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a"):
+            os.utime(path, None)
+
+    if event in ("PostToolUse", "PreToolUse", "UserPromptSubmit", "SubagentStop"):
+        if os.path.exists(wait):
+            os.remove(wait)
+            write("resume")
+            touch(hb)
+            return
+        try:
+            fresh = time.time() - os.path.getmtime(hb) < HB_THROTTLE_S
+        except OSError:
+            fresh = False
+        if not fresh:
+            write("heartbeat", t=task)
+            touch(hb)
+    elif event in ("Stop", "Notification") and bound and not os.environ.get("EUREKA_RUN_ID"):
+        # Only the tab that owns the run waits on the user. A child's Stop is just its end.
+        reason = payload.get("message") if event == "Notification" else "turn ended, waiting for you"
+        write("wait", data={"on": "user", "reason": reason})
+        touch(wait)
+
+
+# ---------------------------------------------------------------- read commands
+
+def cmd_current(args):
+    run = pc.resolve_run()
+    if run:
+        print(run)
+
+
+def cmd_ls(args):
+    pos, o = opts(args, {"all": False, "json": False})
+    now = time.time()
+    views = [pc.load_run(r).view(now, detail=False) for r in pc.list_run_ids()]
+    views.sort(key=lambda v: v.get("last_activity") or 0, reverse=True)
+    if not o.get("all"):
+        views = [v for v in views if v["status"] in ("running", "waiting", "silent")]
+    if o.get("json"):
+        print(json.dumps(views, indent=2))
+        return
+    if not views:
+        print("no active runs" if not o.get("all") else "no runs")
+        return
+    for v in views:
+        print("%-9s %-48s %-28s idle %s" % (v["status"], v["id"], (v.get("current") or "-")[:28],
+                                           fmt_s(v.get("idle_s"))))
+
+
+def cmd_status(args):
+    pos, o = opts(args, {"json": False, "run": True})
+    run = pos[0] if pos else need_run(o)
+    view = pc.load_run(run).view()
+    if o.get("json"):
+        print(json.dumps(view, indent=2))
+        return
+    print("%s  [%s]  %s" % (view["id"], view["status"], view.get("title") or ""))
+    if view.get("waiting"):
+        print("  waiting on %s: %s" % (view["waiting"]["on"], view["waiting"].get("reason") or ""))
+    for t in view["tasks"]:
+        depth = t["id"].count("/")
+        prog = ""
+        if t.get("progress") and t["progress"].get("total"):
+            prog = " %s/%s" % (t["progress"].get("done"), t["progress"]["total"])
+        flag = "" if t["health"] == "ok" else "  <-- " + t["health"].upper()
+        print("  %s%-8s %s%s%s" % ("  " * depth, t["status"], t["title"], prog, flag))
+    for k, val in view["metrics"].items():
+        print("  metric %s = %s" % (k, val))
+
+
+KNOWN = {"run.start", "run.end", "task.start", "task.progress", "task.end", "wait", "resume",
+         "metric", "log", "artifact", "heartbeat"}
+
+
+def check_events(events, allow_open=False):
+    """Lint one run's raw events. Returns (errors, warnings): lists of strings."""
+    err, warn = [], []
+    started, ended, kinds, final = {}, set(), {}, {}
+    run_status = None
+    waiting = None
+    run_end = None
+    seen_start = False
+    for n, ev in events:
+        t, task, d = ev.get("type"), ev.get("task"), ev.get("data") or {}
+        if t not in KNOWN:
+            warn.append("line %d: unknown event type %r" % (n, t))
+        if t == "run.start":
+            if seen_start:
+                err.append("line %d: a second run.start in the same run" % n)
+            seen_start = True
+        elif not seen_start and t != "heartbeat":
+            err.append("line %d: %s before run.start" % (n, t))
+            seen_start = True
+        if run_end is not None and t not in ("heartbeat", "log"):
+            err.append("line %d: %s after run.end (line %d)" % (n, t, run_end))
+        if t == "task.start":
+            if not task:
+                err.append("line %d: task.start without a task id" % n)
+                continue
+            started[task] = n
+            ended.discard(task)
+            kinds[task] = d.get("kind")
+            if d.get("kind") in ("agent", "check") and not d.get("expect_s"):
+                warn.append("line %d: %s task %r has no --expect, so it can never show as overdue"
+                            % (n, d.get("kind"), task))
+            if not d.get("title") or d["title"] == task.rsplit("/", 1)[-1]:
+                warn.append("line %d: task %r has no title, so the dashboard shows the bare id: "
+                            "pass a title after the id" % (n, task))
+            if "/" not in task and d.get("kind") not in (None, "stage"):
+                warn.append("line %d: top-level task %r has kind %r; top-level tasks are the "
+                            "stages on the dashboard" % (n, task, d.get("kind")))
+        elif t == "task.end":
+            if task not in started:
+                warn.append("line %d: task.end for %r, which was never started" % (n, task))
+            ended.add(task)
+            final[task] = d.get("status", "done")
+            if d.get("status") in ("failed", "stuck") and not d.get("summary"):
+                warn.append("line %d: task %r ended %s without --summary" % (n, task, d["status"]))
+        elif t == "task.progress":
+            if d.get("total") is not None and d.get("done") is not None and d["done"] > d["total"]:
+                warn.append("line %d: progress %s/%s on %r is over the total" % (n, d["done"], d["total"], task))
+        elif t == "wait":
+            if waiting is not None:
+                warn.append("line %d: wait while already waiting (line %d) with no resume between"
+                            % (n, waiting))
+            waiting = n
+            if not d.get("reason"):
+                warn.append("line %d: wait without --reason; the user cannot see what to answer" % n)
+        elif t == "resume":
+            waiting = None
+        elif t == "run.end":
+            run_end = n
+            run_status = d.get("status", "done")
+            if d.get("status", "done") in ("failed", "cancelled") and not d.get("summary"):
+                warn.append("line %d: run ended %s without --summary" % (n, d.get("status")))
+        if t not in ("wait", "heartbeat", "log", "metric", "artifact", "run.end") and waiting is not None \
+                and t in ("task.start", "task.end", "task.progress"):
+            warn.append("line %d: %s while still waiting (wait on line %d): call `progress resume` "
+                        "after the user answers" % (n, t, waiting))
+            waiting = None
+    if not seen_start:
+        err.append("no run.start: the run never began")
+    open_tasks = [k for k in started if k not in ended]
+    if run_end is None and not allow_open:
+        err.append("no run.end: the run never finished (every exit path must call `progress run end`)")
+    if run_end is not None or not allow_open:
+        for k in sorted(open_tasks):
+            err.append("task %r (started line %d) never ended" % (k, started[k]))
+    for k, st in final.items():
+        if st != "done":
+            continue
+        bad_kids = sorted(c for c, cs in final.items() if c.startswith(k + "/") and cs in ("failed", "stuck"))
+        if bad_kids:
+            warn.append("task %r ended done, but %s failed: end the parent --status failed"
+                        "" % (k, ", ".join(bad_kids)))
+    if run_status == "done":
+        bad = sorted(k for k, st in final.items() if "/" not in k and st in ("failed", "stuck"))
+        if bad:
+            warn.append("the run ended done, but stage %s failed" % ", ".join(bad))
+    if not any("/" not in k and kinds.get(k) in (None, "stage") for k in started):
+        warn.append("no stage: start at least one top-level task, so the dashboard shows where the run is")
+    return err, warn
+
+
+def cmd_check(args):
+    pos, o = opts(args, {"json": False, "run": True, "open": False})
+    run = pos[0] if pos else need_run(o)
+    path = os.path.join(pc.run_dir(run), "events.jsonl")
+    if not os.path.isfile(path):
+        raise LookupError("no event log for run %r at %s" % (run, path))
+    events, bad = [], []
+    with open(path) as fh:
+        for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            try:
+                events.append((n, json.loads(line)))
+            except ValueError:
+                bad.append("line %d: not valid JSON" % n)
+    err, warn = check_events(events, allow_open=bool(o.get("open")))
+    err = bad + err
+    if o.get("json"):
+        print(json.dumps({"run": run, "errors": err, "warnings": warn, "ok": not err}, indent=2))
+    else:
+        for e in err:
+            print("ERROR: " + e)
+        for w in warn:
+            print("WARN:  " + w)
+        print("check %s: %d errors, %d warnings" % (run, len(err), len(warn)))
+    if err:
+        sys.exit(1)
+
+
+def fmt_s(s):
+    if s is None:
+        return "-"
+    return "%ds" % s if s < 120 else "%dm" % (s // 60)
+
+
+# ---------------------------------------------------------------- dashboard
+
+def cmd_ui(args):
+    action = args[0] if args else "url"
+    url = "http://127.0.0.1:%s" % PORT
+    if action == "url":
+        print(url)
+        return
+    if not shutil.which("docker"):
+        raise RuntimeError("docker is not installed")
+    os.makedirs(pc.root(), exist_ok=True)
+    env = dict(os.environ, EUREKA_PROGRESS_DIR=pc.root(), EUREKA_PROGRESS_PORT=PORT)
+    base = ["docker", "compose", "-f", os.path.join(MODULE, "compose.yaml")]
+    cmds = {"up": ["up", "-d", "--build"], "down": ["down"], "logs": ["logs", "--tail", "100"]}
+    if action not in cmds:
+        raise ValueError("usage: progress ui up|down|url|logs")
+    rc = subprocess.call(base + cmds[action], env=env)
+    if action == "up" and rc == 0:
+        print(url)
+    sys.exit(rc)
+
+
+def cmd_prune(args):
+    pos, o = opts(args, {"days": True})
+    cutoff = time.time() - float(o.get("days", 30)) * 86400
+    for r in pc.list_run_ids():
+        st = pc.load_run(r)
+        if st.ended and st.ended < cutoff:
+            shutil.rmtree(pc.run_dir(r))
+            print("pruned %s" % r)
+
+
+WRITE = {"run": cmd_run, "start": cmd_start, "update": cmd_update, "step": cmd_update,
+         "end": cmd_end, "wait": cmd_wait, "resume": cmd_resume, "metric": cmd_metric,
+         "log": cmd_log, "artifact": cmd_artifact, "heartbeat": cmd_heartbeat, "emit": cmd_emit,
+         "hook": cmd_hook}
+READ = {"current": cmd_current, "ls": cmd_ls, "status": cmd_status, "check": cmd_check, "ui": cmd_ui, "prune": cmd_prune}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd in WRITE:
+        try:
+            WRITE[cmd](rest)
+        except Exception as e:  # a progress problem must never break the run that reports it
+            if cmd != "hook":
+                print("progress: %s (ignored)" % e, file=sys.stderr)
+        return 0
+    if cmd in READ:
+        try:
+            READ[cmd](rest)
+            return 0
+        except (ValueError, LookupError, RuntimeError, OSError) as e:
+            print("progress: %s" % e, file=sys.stderr)
+            return 2
+    print("progress: unknown command %r (see progress --help)" % cmd, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

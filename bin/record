@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# On PATH from the plugin's bin/. Runs the record module's script from wherever the plugin is installed.
+exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/modules/record/record.py" "$@"

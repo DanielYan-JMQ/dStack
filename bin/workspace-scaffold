@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""
+workspace-scaffold — make (or resume) the neutral feature folder of one task, and move its staged
+sources into it.
+
+The folder is docs/agora/<key>-<slug> (key in lower case), or docs/agora/<slug> when there is no
+key. Its agora.json is neutral: `suite: pending`, `stage: intake`. The route (route-set) and
+workspace-stage add the suite later.
+
+Before it writes, it checks the branch is not far behind its base (the freshness gate): it fetches
+the base when it can, counts the commits HEAD is behind, and stops at 30 or more unless
+--accept-behind.
+
+Cases:
+  - a folder under docs/agora/ already records one of the given keys (`source_key` or
+    `source_keys`), whatever its slug: resume it.
+  - --reuse: adopt the folder named by the key and slug even when it records no key or another key
+    (the person said "reuse it"); its keys are added.
+  - the folder does not exist: create it, with inputs/source-1.md … from the staging folder.
+  - the folder exists and records none of the keys (or there is no key): exit 10. The caller asks
+    the person: reuse it (run again with --reuse) or pick a new slug.
+
+Resume: a staged source that is not in inputs/ yet (compared without its ORIGIN line) is added as
+the next source-N; then the intake marker goes back to step 5 and `intake_rounds` to 0 (new
+information starts the questions again). Once the route is set (`suite` is not pending, or `stage`
+is not intake), nothing is added or reset: it prints `RESUMED <folder> · step N · route set` while
+the intake marker is below 15 (steps 14 and 15 are left), and `RESUMED <folder> · intake finished`
+at 15 (a new source then goes through the stage's amend path).
+
+The staging folder must be under <repo>/docs/agora/.staging/. Only the source-N.md files it
+handled are removed from it, after agora.json is written; then the folder itself, if empty.
+
+Usage:
+  workspace-scaffold --root REPO --slug invite-expiry [--key PROJ-1 [--key PROJ-2 …]] --staging DIR [--reuse]
+                     [--kind feature|bug] [--source-type prose|ticket|pm-ticket|prd]
+                     [--named-suite fix|sdd|prd] [--named-tier TIER] [--base REF] [--accept-behind]
+
+The first --key names the folder (docs/agora/proj-1-<slug>); every key is recorded in `source_keys`.
+
+Prints `CREATED <folder>`, `RESUMED <folder> · step N[ · new sources: k]` or
+`RESUMED <folder> · step N · route set` or `RESUMED <folder> · intake finished`, then
+`BEHIND: <n> of <base>` (or `BEHIND: unknown (<why>)`), and `GITIGNORE: …` when the staging folder
+is not git-ignored.
+
+Exit: 0 created or resumed · 2 usage · 10 the folder exists for other work · 11 the branch is 30
+or more commits behind its base.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+BEHIND_LIMIT = 30
+
+
+def git(root, *args):
+    try:
+        r = subprocess.run(["git", "-C", root] + list(args), capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def write_json(p, data):
+    fd, tmp = tempfile.mkstemp(prefix=".agora.", suffix=".tmp", dir=os.path.dirname(p))
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, p)
+
+
+def staged(d):
+    return sorted((f for f in os.listdir(d) if re.match(r"^source-\d+\.md$", f)),
+                  key=lambda f: int(re.findall(r"\d+", f)[0]))
+
+
+def next_source(inputs):
+    nums = [int(m.group(1)) for f in os.listdir(inputs) for m in [re.match(r"^source-(\d+)\.md$", f)] if m]
+    return os.path.join(inputs, "source-%d.md" % (max(nums, default=0) + 1))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Make or resume the neutral feature folder.")
+    ap.add_argument("--root", required=True); ap.add_argument("--slug", required=True)
+    ap.add_argument("--key", action="append", default=[]); ap.add_argument("--staging", required=True)
+    ap.add_argument("--reuse", action="store_true")
+    ap.add_argument("--kind", default=""); ap.add_argument("--source-type", default="")
+    ap.add_argument("--named-suite", default=""); ap.add_argument("--named-tier", default="")
+    ap.add_argument("--base", default=""); ap.add_argument("--accept-behind", action="store_true")
+    a = ap.parse_args()
+    if not re.match(r"^[a-z0-9]+(-[a-z0-9]+){0,7}$", a.slug):
+        sys.stderr.write("workspace-scaffold: --slug must be lowercase words joined by '-'\n"); return 2
+    keys = [k.upper() for k in a.key]
+    if any(not re.match(r"^[A-Z][A-Z0-9]+-\d+$", k) for k in keys):
+        sys.stderr.write("workspace-scaffold: --key must look like PROJ-123\n"); return 2
+    rc, top, _ = git(a.root, "rev-parse", "--show-toplevel")
+    if rc != 0:
+        sys.stderr.write("workspace-scaffold: %s is not a git repository\n" % a.root); return 2
+    top = os.path.realpath(top)
+    staging = os.path.realpath(a.staging)
+    if not staging.startswith(os.path.join(top, "docs", "agora", ".staging") + os.sep):
+        sys.stderr.write("workspace-scaffold: --staging must be under %s/docs/agora/.staging/\n" % top); return 2
+    if not os.path.isdir(staging) or not staged(staging):
+        sys.stderr.write("workspace-scaffold: no source-N.md in %s\n" % a.staging); return 2
+    a.staging = staging
+    # freshness gate
+    base = a.base
+    if not base:
+        rc, out, _ = git(top, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        base = out if rc == 0 else ""
+    behind_line = "BEHIND: unknown (no base branch found)"
+    if base:
+        remote, _, branch = base.partition("/")
+        if branch:
+            git(top, "fetch", "--quiet", remote, branch)
+        rc, out, err = git(top, "rev-list", "--count", "HEAD.." + base)
+        if rc == 0:
+            n = int(out or 0)
+            behind_line = "BEHIND: %d of %s" % (n, base)
+            if n >= BEHIND_LIMIT and not a.accept_behind:
+                print(behind_line)
+                sys.stderr.write("workspace-scaffold: the branch is %d commits behind %s. Update it, or run "
+                                 "again with --accept-behind.\n" % (n, base))
+                return 11
+        else:
+            behind_line = "BEHIND: unknown (%s)" % (err.splitlines()[0] if err else "rev-list failed")
+    agora = os.path.join(top, "docs", "agora")
+    name = ("%s-%s" % (keys[0].lower(), a.slug)) if keys else a.slug
+    folder = os.path.join(agora, name)
+    found = find_by_key(agora, keys) if keys else None
+    if found and not a.reuse:
+        folder = found
+    p = os.path.join(folder, "agora.json")
+    if os.path.exists(folder):
+        data = read(p)
+        mine = set(data.get("source_keys") or ([data["source_key"]] if data.get("source_key") else []))
+        if not a.reuse and not (keys and mine & set(keys)):
+            sys.stderr.write("workspace-scaffold: %s exists and holds other work (keys %s). Reuse it "
+                             "(run again with --reuse) or pick a new slug.\n" % (folder, sorted(mine) or "none"))
+            return 10
+        recorded = list(data.get("source_keys") or ([data["source_key"]] if data.get("source_key") else []))
+        data["source_keys"] = recorded + [k for k in keys if k not in recorded]
+        data["source_key"] = data["source_keys"][0] if data["source_keys"] else None
+        if data.get("suite", "pending") != "pending" or data.get("stage", "intake") != "intake":
+            write_json(p, data)
+            clean(a.staging, [])
+            step = int(data.get("intake_step", 0) or 0)
+            print("RESUMED %s · %s" % (folder, "intake finished" if step >= 15 else "step %d · route set" % step))
+            print(behind_line)
+            return 0
+        inputs = os.path.join(folder, "inputs")
+        os.makedirs(inputs, exist_ok=True)
+        os.makedirs(os.path.join(folder, "outputs"), exist_ok=True)
+        have = [os.path.join(inputs, f) for f in os.listdir(inputs) if f.startswith("source-")]
+        new, handled = 0, []
+        for f in staged(a.staging):
+            src = os.path.join(a.staging, f)
+            handled.append(f)
+            if any(body(src) == body(h) for h in have):
+                continue
+            shutil.copy2(src, next_source(inputs)); new += 1
+        data.setdefault("feature", os.path.basename(folder))
+        data.setdefault("suite", "pending"); data.setdefault("stage", "intake")
+        if new:
+            data["intake_step"] = min(int(data.get("intake_step", 0) or 0), 5)
+            data["intake_rounds"] = 0
+        write_json(p, data)
+        clean(a.staging, handled)
+        print("RESUMED %s · step %s%s" % (folder, data.get("intake_step", 0), " · new sources: %d" % new if new else ""))
+    else:
+        inputs = os.path.join(folder, "inputs")
+        os.makedirs(os.path.join(folder, "outputs"))
+        os.makedirs(inputs)
+        handled = []
+        for f in staged(a.staging):
+            shutil.copy2(os.path.join(a.staging, f), next_source(inputs)); handled.append(f)
+        write_json(p, {
+            "feature": name, "suite": "pending", "stage": "intake",
+            "source_key": keys[0] if keys else None, "source_keys": keys,
+            "kind": a.kind or None, "source_type": a.source_type or None,
+            "named": {"suite": a.named_suite or None, "tier": a.named_tier or None},
+            "intake_step": 0, "intake_rounds": 0, "repos": [],
+        })
+        clean(a.staging, handled)
+        print("CREATED %s" % folder)
+    print(behind_line)
+    rc, _, _ = git(top, "check-ignore", "-q", "docs/agora/.staging/x")
+    if rc != 0:
+        print("GITIGNORE: docs/agora/.staging/ is not git-ignored; ask the person to add it")
+    return 0
+
+
+def read(p):
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def find_by_key(agora, keys):
+    if not os.path.isdir(agora):
+        return None
+    for d in sorted(os.listdir(agora)):
+        p = os.path.join(agora, d, "agora.json")
+        if d.startswith(".") or not os.path.isfile(p):
+            continue
+        data = read(p)
+        mine = set(data.get("source_keys") or ([data["source_key"]] if data.get("source_key") else []))
+        if mine & set(keys):
+            return os.path.join(agora, d)
+    return None
+
+
+def clean(staging, handled):
+    for f in handled:
+        try:
+            os.remove(os.path.join(staging, f))
+        except OSError:
+            pass
+    try:
+        os.rmdir(staging)
+    except OSError:
+        pass
+
+
+def body(path):
+    """The text after the ORIGIN line, so the same ticket fetched on another day counts as known."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        t = fh.read()
+    return t.split("\n", 1)[1].strip() if t.startswith("ORIGIN:") else t.strip()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

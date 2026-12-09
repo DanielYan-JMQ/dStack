@@ -1,0 +1,1403 @@
+#!/usr/bin/env python3
+"""implement-tool — deterministic wave scheduler, mechanical gate, state ledger,
+and path-scoped wave committer for the implement module.
+
+Subcommands:
+  prep         Discover approved units/tasks, validate DAG/waves, compute profile
+               review checkpoints, check unit-00 prerequisites, init/resume state.
+  mark         Take a plan-diff marker + record base HEAD SHA for a unit or wave.
+  gate         Run 0-token mechanical gate for a unit: actual-diff scope check,
+               no-worker-commit check, comment-ratio check, and unit Verify cmd.
+  wave-gate    Verify all units in a wave passed, check wave diff + comment-ratio,
+               run optional integrated verify cmd, report if review checkpoint due.
+  commit-wave  Safely stage and commit ONLY a verified wave's files (--only).
+  ruling       Record a reversible implementation ruling in build-state.json.
+  status       Print a compact <=15-line resumable status summary.
+
+Exit: 0 pass · 1 gate/check failure · 2 usage or missing target.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable, Optional
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin")
+
+PROFILES = ("fast", "balanced", "strict")
+COMMIT_MODES = ("off", "ask", "wave")
+PROTECTED_BRANCHES = {"main", "master"}
+AI_ATTRIBUTION_RE = re.compile(
+    r"(?:^|\n)\s*(?:co-authored-by\s*:.*(?:claude|anthropic|openai|codex|gemini|copilot|cursor|ai|bot)|"
+    r"generated\s+(?:with|by)\s+(?:claude|ai|gpt|gemini|codex))",
+    re.I,
+)
+COVERAGE_IGNORE_RE = re.compile(
+    r"(?:#\s*pragma\s*:\s*no\s+cover\b|"
+    r"istanbul\s+ignore\b|"
+    r"v8\s+ignore\b|"
+    r"c8\s+ignore\b|"
+    r"@codeCoverageIgnore\b|"
+    r"coverage\s*:\s*ignore\b|"
+    r"//\s*nocov\b)",
+    re.I,
+)
+TEST_FILE_RE = re.compile(
+    r"(?:(?:^|/)tests?/|__tests__/|(?:^|/)test_[^/]+$|_test\.[^/]+$|"
+    r"\.(?:test|spec)\.[^/]+$|(?:Test|Spec)\.(?:java|kt|scala|rb|php|cs|go|ts|tsx|js|jsx|py)$)"
+)
+TAIL_MAX_LINES = 80
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"implement-tool: {msg}\n")
+    sys.exit(code)
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: Optional[str] = None,
+    timeout: Optional[int] = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def resolve_repo(feature_dir: str, repo_arg: Optional[str]) -> str:
+    if repo_arg:
+        r = os.path.realpath(repo_arg)
+        if not os.path.isdir(r):
+            die(f"repo directory does not exist: {repo_arg}")
+        return r
+    p = run_cmd(["git", "-C", feature_dir, "rev-parse", "--show-toplevel"])
+    if p.returncode == 0 and p.stdout.strip():
+        return os.path.realpath(p.stdout.strip())
+    return os.path.realpath(os.getcwd())
+
+
+def git_head(repo: str) -> str:
+    p = run_cmd(["git", "-C", repo, "rev-parse", "HEAD"])
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def git_branch(repo: str) -> str:
+    p = run_cmd(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"])
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def git_dirty_files(repo: str) -> list[str]:
+    p = run_cmd(["git", "-C", repo, "status", "--porcelain"])
+    if p.returncode != 0:
+        return []
+    out = []
+    for line in p.stdout.splitlines():
+        if len(line) >= 4:
+            path = line[3:].strip()
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1].strip()
+            out.append(path)
+    return out
+
+
+def normalize_rel(repo: str, path: str) -> str:
+    p = path.strip().strip("`").strip()
+    if not p:
+        return ""
+    real_repo = os.path.realpath(repo)
+    full = os.path.realpath(p) if os.path.isabs(p) else os.path.realpath(os.path.join(real_repo, p))
+    try:
+        rel = os.path.relpath(full, real_repo)
+    except ValueError:
+        rel = p
+    rel = rel.replace("\\", "/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
+def feature_rel_prefix(repo: str, feature_dir: str) -> Optional[str]:
+    real_repo = os.path.realpath(repo)
+    real_fdir = os.path.realpath(feature_dir)
+    try:
+        common = os.path.commonpath([real_repo, real_fdir])
+    except ValueError:
+        return None
+    if common != real_repo:
+        return None
+    rel = os.path.relpath(real_fdir, real_repo).replace("\\", "/")
+    if rel in (".", ""):
+        return None
+    return rel.rstrip("/") + "/"
+
+
+def filter_non_feature_paths(paths: list[str], fprefix: Optional[str]) -> list[str]:
+    if not fprefix:
+        return paths
+    return [p for p in paths if not p.startswith(fprefix) and p != fprefix.rstrip("/")]
+
+
+def state_path(feature_dir: str) -> str:
+    return os.path.join(feature_dir, "outputs", "build-state.json")
+
+
+def load_state(feature_dir: str) -> Optional[dict[str, Any]]:
+    sp = state_path(feature_dir)
+    if not os.path.isfile(sp):
+        return None
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as exc:
+        die(f"failed to read {sp}: {exc}")
+
+
+def save_state(feature_dir: str, state: dict[str, Any]) -> str:
+    sp = state_path(feature_dir)
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    state["updated_at"] = now_iso()
+    fd, tmp = tempfile.mkstemp(prefix=".build-state.", suffix=".tmp", dir=os.path.dirname(sp))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, sp)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return sp
+
+
+def mutate_state(
+    feature_dir: str,
+    updater: Callable[[dict[str, Any]], Any],
+) -> tuple[dict[str, Any], Any]:
+    """Reload, mutate, and atomically save build-state.json under an exclusive flock."""
+    sp = state_path(feature_dir)
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    lock_path = os.path.join(os.path.dirname(sp), ".build-state.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            st = load_state(feature_dir)
+            if not st:
+                die("no build-state.json found; run `implement-tool prep` first")
+            res = updater(st)
+            save_state(feature_dir, st)
+            return st, res
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def plan_diff_mark(repo: str, out_file: str) -> None:
+    p = run_cmd([os.path.join(BIN, "plan-diff"), "--repo", repo, "--mark"])
+    if p.returncode != 0:
+        die(f"plan-diff --mark failed: {p.stderr.strip() or p.stdout.strip()}", code=1)
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    with open(out_file, "w", encoding="utf-8") as fh:
+        fh.write(p.stdout)
+
+
+def plan_diff_changed_files(repo: str, marker_file: str) -> list[str]:
+    p = run_cmd(
+        [
+            os.path.join(BIN, "plan-diff"),
+            "--repo",
+            repo,
+            "--since",
+            marker_file,
+            "--name-only",
+            "--null",
+        ]
+    )
+    if p.returncode != 0:
+        die(f"plan-diff --name-only failed: {p.stderr.strip() or p.stdout.strip()}", code=1)
+    raw = [x for x in p.stdout.split("\0") if x]
+    return sorted({normalize_rel(repo, x) for x in raw if x})
+
+
+def plan_diff_patch(repo: str, marker_file: str, label: Optional[str] = None) -> str:
+    cmd = [os.path.join(BIN, "plan-diff"), "--repo", repo, "--since", marker_file]
+    if label:
+        cmd.extend(["--label", label])
+    p = run_cmd(cmd)
+    if p.returncode != 0:
+        die(f"plan-diff --since failed: {p.stderr.strip() or p.stdout.strip()}", code=1)
+    return p.stdout
+
+
+def run_comment_ratio(repo: str, marker_file: str) -> list[str]:
+    tool = os.path.join(BIN, "comment-ratio")
+    if not os.path.isfile(tool):
+        return []
+    p = run_cmd([tool, "--strict", "--repo", repo, "--since", marker_file])
+    if p.returncode == 0:
+        return []
+    lines = [ln.strip() for ln in (p.stdout + "\n" + p.stderr).splitlines() if ln.strip()]
+    flagged = [ln for ln in lines if not ln.lower().startswith("comment-ratio: total added")]
+    return flagged or lines or [f"comment-ratio exited {p.returncode}"]
+
+
+def find_coverage_ignore_pragmas(patch_text: str) -> list[str]:
+    """Detect newly added coverage-ignore pragmas in unified diff `+` lines."""
+    hits: list[str] = []
+    cur_file = "<diff>"
+    for line in patch_text.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:].strip()
+            continue
+        if line.startswith("+++ "):
+            cur_file = line[4:].strip()
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            added = line[1:]
+            if COVERAGE_IGNORE_RE.search(added):
+                hits.append(f"{cur_file}: {added.strip()[:120]}")
+    return hits
+
+
+def is_test_path(rel_path: str) -> bool:
+    return bool(TEST_FILE_RE.search(rel_path.replace("\\", "/")))
+
+
+def read_dotenv_key(dotenv_path: str, key: str) -> Optional[str]:
+    if not os.path.isfile(dotenv_path):
+        return None
+    try:
+        with open(dotenv_path, encoding="utf-8") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                if ln.startswith("export "):
+                    ln = ln[7:].strip()
+                if "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                if k.strip() != key:
+                    continue
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    q = v[0]
+                    v = v[1:-1]
+                    if q == '"':
+                        v = v.replace('\\"', '"')
+                return v.strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def resolve_coverage_cmd(
+    repo: str,
+    feature_dir: Optional[str],
+    cli_cmd: Optional[str],
+) -> tuple[Optional[str], str]:
+    """Resolve coverage_cmd: CLI -> feature agora.json -> project agora.project.json -> env / .env."""
+    if cli_cmd and cli_cmd.strip():
+        return cli_cmd.strip(), "cli"
+    if feature_dir:
+        fcfg = os.path.join(feature_dir, "agora.json")
+        if os.path.isfile(fcfg):
+            try:
+                val = json.load(open(fcfg, encoding="utf-8")).get("coverage_cmd")
+                if isinstance(val, str) and val.strip():
+                    return val.strip(), fcfg
+            except (OSError, ValueError):
+                pass
+    pcfg = os.path.join(repo, "docs", "agora", "agora.project.json")
+    if os.path.isfile(pcfg):
+        try:
+            val = json.load(open(pcfg, encoding="utf-8")).get("coverage_cmd")
+            if isinstance(val, str) and val.strip():
+                return val.strip(), pcfg
+        except (OSError, ValueError):
+            pass
+    env_val = os.environ.get("EUREKA_COVERAGE_CMD", "").strip()
+    if env_val:
+        return env_val, "env:EUREKA_COVERAGE_CMD"
+    dotenv = os.path.join(repo, ".env")
+    dot_val = read_dotenv_key(dotenv, "EUREKA_COVERAGE_CMD")
+    if dot_val:
+        return dot_val, dotenv
+    return None, "none"
+
+
+def load_plan_sources(
+    feature_dir: str,
+    repo: str,
+    only_ids: Optional[list[str]],
+    serial: bool,
+) -> dict[str, Any]:
+    """Load units + waves from design-approved.json or bin/design-tool check --json."""
+    approved = os.path.join(feature_dir, "outputs", "design-approved.json")
+    units_dir = os.path.join(feature_dir, "outputs", "units")
+    prereq_file = os.path.join(units_dir, "unit-00.md")
+    has_prereq = os.path.isfile(prereq_file)
+
+    raw_units: list[dict[str, Any]] = []
+    raw_waves: list[dict[str, Any]] = []
+    source_kind = ""
+
+    if os.path.isfile(approved):
+        source_kind = "design-approved.json"
+        try:
+            data = json.load(open(approved, encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            die(f"invalid design-approved.json: {exc}")
+        raw_units = data.get("units", [])
+        raw_waves = data.get("waves", [])
+    elif os.path.isdir(units_dir):
+        source_kind = "outputs/units"
+        p = run_cmd(
+            [
+                os.path.join(BIN, "design-tool"),
+                "check",
+                "--feature-dir",
+                feature_dir,
+                "--repo",
+                repo,
+                "--json",
+            ]
+        )
+        if p.returncode != 0:
+            die(
+                f"design-tool check failed; fix design before implementing:\n{p.stdout}\n{p.stderr}",
+                code=1,
+            )
+        try:
+            data = json.loads(p.stdout)
+        except ValueError as exc:
+            die(f"could not parse design-tool check JSON: {exc}")
+        raw_units = [
+            {
+                "id": u["id"],
+                "depends_on": u.get("depends_on", []),
+                "files": u.get("files", []),
+                "shared_state": u.get("shared_state", ["none"]),
+                "verify": u.get("verify", ""),
+            }
+            for u in data.get("units", [])
+        ]
+        raw_waves = data.get("waves", [])
+    else:
+        die(
+            f"no outputs/design-approved.json or outputs/units/ found under {feature_dir}. "
+            "Run /eureka:design-run first."
+        )
+
+    if not raw_units:
+        die(f"no implementation units found in {source_kind}")
+
+    # Normalize units
+    units_by_id: dict[str, dict[str, Any]] = {}
+    for u in raw_units:
+        uid = u["id"]
+        ufile = os.path.join(units_dir, f"{uid}.md")
+        units_by_id[uid] = {
+            "id": uid,
+            "file": ufile if os.path.isfile(ufile) else "",
+            "depends_on": list(u.get("depends_on", [])),
+            "files": sorted({normalize_rel(repo, f) for f in u.get("files", []) if f}),
+            "shared_state": list(u.get("shared_state", ["none"])),
+            "verify": (u.get("verify") or "").strip(),
+        }
+
+    # Filter if --only specified
+    if only_ids:
+        unknown = [uid for uid in only_ids if uid not in units_by_id]
+        if unknown:
+            die(f"--only references unknown unit(s): {', '.join(unknown)}")
+        keep = set(only_ids)
+        units_by_id = {uid: u for uid, u in units_by_id.items() if uid in keep}
+
+    # Recompute waves deterministically (respecting --only and --serial)
+    waves = compute_execution_waves(units_by_id, serial=serial, raw_waves=None if (only_ids or serial) else raw_waves)
+    foundation_waves = compute_foundation_waves(units_by_id, waves)
+
+    return {
+        "source": source_kind,
+        "prereq_unit": prereq_file if has_prereq else None,
+        "units": units_by_id,
+        "waves": waves,
+        "foundation_waves": foundation_waves,
+    }
+
+
+def compute_execution_waves(
+    units_by_id: dict[str, dict[str, Any]],
+    serial: bool = False,
+    raw_waves: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Compute dependency-ordered waves. Each wave is either parallel ([P]) or sequential ([S])."""
+    if raw_waves:
+        # Flatten any raw wave that contains BOTH parallel and serialized units into ordered waves
+        out = []
+        idx = 1
+        for rw in raw_waves:
+            par = [uid for uid in rw.get("parallel", []) if uid in units_by_id]
+            seq = [
+                (item["id"] if isinstance(item, dict) else item)
+                for item in rw.get("sequential", [])
+            ]
+            seq = [uid for uid in seq if uid in units_by_id]
+            if par:
+                out.append(
+                    {
+                        "wave": idx,
+                        "mode": "parallel" if len(par) > 1 else "sequential",
+                        "units": par,
+                    }
+                )
+                idx += 1
+            for uid in seq:
+                out.append({"wave": idx, "mode": "sequential", "units": [uid]})
+                idx += 1
+        return out
+
+    # Kahn topological layering
+    indeg = {uid: 0 for uid in units_by_id}
+    children: dict[str, list[str]] = {uid: [] for uid in units_by_id}
+    for uid, u in units_by_id.items():
+        for dep in u["depends_on"]:
+            if dep in units_by_id:
+                indeg[uid] += 1
+                children[dep].append(uid)
+
+    ready = sorted(uid for uid, deg in indeg.items() if deg == 0)
+    waves: list[dict[str, Any]] = []
+    idx = 1
+    seen = 0
+    while ready:
+        current = list(ready)
+        next_ready = []
+        for uid in current:
+            seen += 1
+            for ch in children[uid]:
+                indeg[ch] -= 1
+                if indeg[ch] == 0:
+                    next_ready.append(ch)
+
+        if serial:
+            for uid in current:
+                waves.append({"wave": idx, "mode": "sequential", "units": [uid]})
+                idx += 1
+        else:
+            par_candidates = [uid for uid in current if units_by_id[uid]["shared_state"] == ["none"]]
+            seq_units = [uid for uid in current if uid not in par_candidates]
+            # Greedy file-disjoint partition for parallel candidates
+            remaining = list(par_candidates)
+            while remaining:
+                batch = []
+                used_files: set[str] = set()
+                next_rem = []
+                for uid in remaining:
+                    ufiles = set(units_by_id[uid]["files"])
+                    if not (ufiles & used_files):
+                        batch.append(uid)
+                        used_files |= ufiles
+                    else:
+                        next_rem.append(uid)
+                waves.append(
+                    {
+                        "wave": idx,
+                        "mode": "parallel" if len(batch) > 1 else "sequential",
+                        "units": batch,
+                    }
+                )
+                idx += 1
+                remaining = next_rem
+            for uid in seq_units:
+                waves.append({"wave": idx, "mode": "sequential", "units": [uid]})
+                idx += 1
+
+        ready = sorted(next_ready)
+
+    if seen != len(units_by_id):
+        die("dependency cycle detected among selected units", code=1)
+    return waves
+
+
+def compute_foundation_waves(
+    units_by_id: dict[str, dict[str, Any]],
+    waves: list[dict[str, Any]],
+) -> list[int]:
+    """Identify non-final foundation waves worth mid-build review under strict.
+
+    1. Primary (fan-out hubs): any non-final wave containing a unit with >= 2
+       direct downstream dependents.
+    2. Fallback (deep linear chains): if no direct fan-out hub exists and there
+       are >= 3 waves, pick the earliest wave containing a unit with >= 2
+       transitive downstream dependents across >= 2 later waves.
+    """
+    if len(waves) <= 1:
+        return []
+    children: dict[str, set[str]] = {uid: set() for uid in units_by_id}
+    for uid, u in units_by_id.items():
+        for dep in u["depends_on"]:
+            if dep in children:
+                children[dep].add(uid)
+
+    final_wave_num = waves[-1]["wave"]
+    foundations = [
+        w["wave"]
+        for w in waves
+        if w["wave"] != final_wave_num
+        and any(len(children.get(uid, ())) >= 2 for uid in w["units"])
+    ]
+    if foundations or len(waves) < 3:
+        return foundations
+
+    wave_of: dict[str, int] = {uid: w["wave"] for w in waves for uid in w["units"]}
+
+    def transitive_downstream(start: str) -> set[str]:
+        seen_ids: set[str] = set()
+        stack = list(children.get(start, ()))
+        while stack:
+            cur = stack.pop()
+            if cur not in seen_ids:
+                seen_ids.add(cur)
+                stack.extend(children.get(cur, ()))
+        return seen_ids
+
+    for w in waves:
+        if w["wave"] == final_wave_num:
+            continue
+        for uid in w["units"]:
+            down = transitive_downstream(uid)
+            down_waves = {wave_of[d] for d in down if d in wave_of} - {w["wave"]}
+            if len(down) >= 2 and len(down_waves) >= 2:
+                return [w["wave"]]
+    return []
+
+
+def compute_review_checkpoints(
+    profile: str,
+    waves: list[dict[str, Any]],
+    foundation_waves: list[int],
+    unit_count: int,
+) -> list[int]:
+    """Return wave numbers needing mid-build code review (strict foundation waves only).
+
+    fast and balanced skip mid-build LLM code reviews; verify-run owns whole-branch code review.
+    """
+    if not waves or profile != "strict":
+        return []
+    return sorted(set(foundation_waves))
+
+
+def cmd_prep(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    if not os.path.isdir(fdir):
+        die(f"feature directory does not exist: {args.feature_dir}")
+    repo = resolve_repo(fdir, args.repo)
+
+    only_ids = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
+    plan = load_plan_sources(fdir, repo, only_ids=only_ids, serial=args.serial)
+
+    waves = plan["waves"]
+    units = plan["units"]
+    foundation_waves = plan["foundation_waves"]
+    checkpoints = compute_review_checkpoints(args.profile, waves, foundation_waves, len(units))
+
+    existing = load_state(fdir)
+    unit_states: dict[str, Any] = {}
+    prior_wave_states: dict[str, Any] = {}
+    rulings: list[dict[str, Any]] = []
+    if existing and not args.reset:
+        unit_states = existing.get("unit_states", {})
+        prior_wave_states = existing.get("wave_states", {})
+        rulings = existing.get("rulings", [])
+
+    for uid in units:
+        if uid not in unit_states:
+            unit_states[uid] = {"status": "pending"}
+    wave_states: dict[str, Any] = {}
+    for w in waves:
+        wk = str(w["wave"])
+        prev = prior_wave_states.get(wk, {})
+        all_units_done = all(unit_states.get(uid, {}).get("status") == "done" for uid in w["units"])
+        same_membership = prev.get("units") == w["units"]
+        if prev.get("status") == "done" and same_membership and all_units_done:
+            wave_states[wk] = dict(prev)
+        else:
+            wave_states[wk] = {"status": "pending", "units": list(w["units"])}
+
+    pending_units = [uid for uid in units if unit_states.get(uid, {}).get("status") != "done"]
+    dispatch_mode = (
+        "inline"
+        if (args.inline or (args.profile == "fast" and len(pending_units) <= 2))
+        else "wave"
+    )
+
+    branch = git_branch(repo)
+    fprefix = feature_rel_prefix(repo, fdir)
+    dirty = filter_non_feature_paths(git_dirty_files(repo), fprefix)
+
+    state = {
+        "schema_version": 1,
+        "feature_dir": fdir,
+        "repo": repo,
+        "source": plan["source"],
+        "profile": args.profile,
+        "commit_mode": args.commit,
+        "serial": bool(args.serial),
+        "dispatch_mode": dispatch_mode,
+        "base_branch": branch,
+        "initial_head": (existing or {}).get("initial_head") or git_head(repo),
+        "prereq_unit": plan["prereq_unit"],
+        "units": units,
+        "waves": waves,
+        "foundation_waves": foundation_waves,
+        "review_checkpoints": checkpoints,
+        "unit_states": unit_states,
+        "wave_states": wave_states,
+        "rulings": rulings,
+    }
+    sp = save_state(fdir, state)
+
+    next_wave = next(
+        (w for w in waves if wave_states.get(str(w["wave"]), {}).get("status") != "done"),
+        None,
+    )
+    summary = {
+        "state_file": sp,
+        "repo": repo,
+        "branch": branch,
+        "dirty_non_feature_files": dirty,
+        "profile": args.profile,
+        "commit_mode": args.commit,
+        "dispatch_mode": dispatch_mode,
+        "prereq_unit": plan["prereq_unit"],
+        "unit_count": len(units),
+        "pending_units": pending_units,
+        "waves": waves,
+        "foundation_waves": foundation_waves,
+        "review_checkpoints": checkpoints,
+        "next_wave": next_wave,
+    }
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    print(f"IMPLEMENT-PREP: {fdir}")
+    print(f"  repo:        {repo} (branch={branch}, dirty_code_files={len(dirty)})")
+    print(f"  profile:     {args.profile} | dispatch={dispatch_mode} | commit={args.commit}")
+    print(f"  units:       {len(units)} total, {len(pending_units)} pending | waves={len(waves)}")
+    print(f"  checkpoints: {checkpoints or 'none'} (foundation={foundation_waves or 'none'})")
+    if plan["prereq_unit"]:
+        print(f"  pre-check:   {plan['prereq_unit']} (verify prerequisites before Wave 1)")
+    for w in waves:
+        tag = "[P]" if w["mode"] == "parallel" else "[S]"
+        st = wave_states.get(str(w["wave"]), {}).get("status", "pending")
+        cp = " <- review checkpoint" if w["wave"] in checkpoints else ""
+        print(f"  Wave {w['wave']} {tag} ({st}): {', '.join(w['units'])}{cp}")
+    print(f"  state:       {sp}")
+    return 0
+
+
+def find_unit_wave(state: dict[str, Any], uid: str) -> Optional[dict[str, Any]]:
+    for w in state.get("waves", []):
+        if uid in w.get("units", []):
+            return w
+    return None
+
+
+def cmd_mark(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    state = load_state(fdir)
+    if not state:
+        die("no build-state.json found; run `implement-tool prep` first")
+    repo = resolve_repo(fdir, args.repo or state.get("repo"))
+    head = git_head(repo)
+
+    if args.wave is not None:
+        wk = str(args.wave)
+        wave_obj = next((w for w in state["waves"] if w["wave"] == args.wave), None)
+        if not wave_obj:
+            die(f"unknown wave {args.wave}")
+        marker = os.path.join(fdir, "history", "implement", f"wave-{args.wave}", "marker.json")
+        plan_diff_mark(repo, marker)
+
+        def _apply_wave_mark(st: dict[str, Any]) -> None:
+            ws = st["wave_states"].setdefault(wk, {})
+            ws["units"] = list(wave_obj["units"])
+            ws["marker"] = marker
+            ws["base_head"] = head
+            ws["status"] = "in_progress"
+            for uid in wave_obj["units"]:
+                us = st["unit_states"].setdefault(uid, {})
+                if us.get("status") != "done":
+                    us["marker"] = marker
+                    us["base_head"] = head
+                    us["status"] = "in_progress"
+
+        mutate_state(fdir, _apply_wave_mark)
+        if args.json:
+            print(json.dumps({"wave": args.wave, "marker": marker, "base_head": head}, indent=2))
+        else:
+            print(f"IMPLEMENT-MARK: wave-{args.wave} marker={marker} head={head[:10]}")
+        return 0
+
+    if not args.unit:
+        die("provide --unit <id> or --wave <N>")
+    uid = args.unit
+    if uid not in state["units"]:
+        die(f"unknown unit: {uid}")
+    marker = os.path.join(fdir, "history", "implement", uid, "marker.json")
+    plan_diff_mark(repo, marker)
+
+    def _apply_unit_mark(st: dict[str, Any]) -> None:
+        us = st["unit_states"].setdefault(uid, {})
+        us["marker"] = marker
+        us["base_head"] = head
+        us["status"] = "in_progress"
+
+    mutate_state(fdir, _apply_unit_mark)
+    if args.json:
+        print(json.dumps({"unit": uid, "marker": marker, "base_head": head}, indent=2))
+    else:
+        print(f"IMPLEMENT-MARK: {uid} marker={marker} head={head[:10]}")
+    return 0
+
+
+def run_verify_command(cmd_str: str, cwd: str, log_path: str, timeout: int = 300) -> dict[str, Any]:
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    try:
+        p = subprocess.run(
+            cmd_str,
+            cwd=cwd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        exit_code = p.returncode
+        combined = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+    except subprocess.TimeoutExpired as exc:
+        exit_code = 124
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        combined = (out + "\n" + err + f"\nTIMEOUT after {timeout}s").strip()
+    lines = combined.splitlines()
+    tail = "\n".join(lines[-TAIL_MAX_LINES:])
+    with open(log_path, "w", encoding="utf-8") as fh:
+        fh.write(f"$ {cmd_str}\nexit={exit_code}\n---\n{tail}\n")
+    return {
+        "cmd": cmd_str,
+        "exit_code": exit_code,
+        "log": log_path,
+        "tail": tail,
+    }
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    state = load_state(fdir)
+    if not state:
+        die("no build-state.json found; run `implement-tool prep` first")
+    repo = resolve_repo(fdir, args.repo or state.get("repo"))
+    uid = args.unit
+    if uid not in state["units"]:
+        die(f"unknown unit: {uid}")
+
+    unit = state["units"][uid]
+    us = state["unit_states"].setdefault(uid, {})
+    marker = args.marker or us.get("marker")
+    if not marker or not os.path.isfile(marker):
+        die(f"no marker found for {uid}; run `implement-tool mark --unit {uid}` or `--wave <N>` first")
+
+    wave_obj = find_unit_wave(state, uid)
+    is_parallel_wave = bool(wave_obj and wave_obj.get("mode") == "parallel")
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # 1. No-worker-commit check
+    base_head = us.get("base_head")
+    cur_head = git_head(repo)
+    if base_head and cur_head and base_head != cur_head:
+        errors.append(
+            f"worker modified git HEAD ({base_head[:10]} -> {cur_head[:10]}); workers must never commit"
+        )
+
+    # 2. Actual-diff scope check
+    fprefix = feature_rel_prefix(repo, fdir)
+    changed_all = plan_diff_changed_files(repo, marker)
+    changed = filter_non_feature_paths(changed_all, fprefix)
+
+    declared_unit = set(unit["files"])
+    if is_parallel_wave and wave_obj:
+        allowed_scope = set()
+        for sibling in wave_obj["units"]:
+            allowed_scope |= set(state["units"][sibling]["files"])
+    else:
+        allowed_scope = set(declared_unit)
+
+    undeclared = sorted(f for f in changed if f not in allowed_scope)
+    if undeclared and not args.allow_undeclared:
+        errors.append(f"undeclared files edited outside scope: {', '.join(undeclared)}")
+    elif undeclared:
+        warnings.append(f"undeclared files allowed via --allow-undeclared: {', '.join(undeclared)}")
+
+    unit_touched = sorted(f for f in changed if f in declared_unit)
+    if not unit_touched and not args.allow_empty:
+        errors.append(
+            f"no declared files for {uid} changed since marker (expected at least one of: {', '.join(sorted(declared_unit))})"
+        )
+
+    # Save per-unit diff snapshot
+    diff_path = os.path.join(fdir, "history", "implement", uid, "diff.md")
+    os.makedirs(os.path.dirname(diff_path), exist_ok=True)
+    patch_text = plan_diff_patch(repo, marker, label=uid)
+    with open(diff_path, "w", encoding="utf-8") as fh:
+        fh.write(patch_text)
+
+    # 3. Anti-slop comment ratio & coverage-ignore pragma checks
+    comment_flags = run_comment_ratio(repo, marker)
+    if comment_flags:
+        if args.strict_comments:
+            errors.extend(f"comment-ratio: {ln}" for ln in comment_flags)
+        else:
+            warnings.extend(f"comment-ratio: {ln}" for ln in comment_flags)
+    if not args.allow_ignore_pragmas:
+        for hit in find_coverage_ignore_pragmas(patch_text):
+            errors.append(f"coverage-ignore pragma added (remove instead of hiding gaps): {hit}")
+
+    # 4. Run Verify command
+    verify_cmd = (args.verify_cmd or unit.get("verify") or "").strip()
+    verify_res = None
+    if verify_cmd and not args.skip_verify:
+        log_path = os.path.join(fdir, "history", "implement", uid, "verify.log")
+        verify_res = run_verify_command(verify_cmd, cwd=repo, log_path=log_path)
+        if verify_res["exit_code"] != 0:
+            errors.append(f"verify command failed (exit {verify_res['exit_code']}): {verify_cmd}")
+        else:
+            after_changed = filter_non_feature_paths(plan_diff_changed_files(repo, marker), fprefix)
+            verify_strays = sorted(f for f in after_changed if f not in allowed_scope and f not in undeclared)
+            if verify_strays:
+                warnings.append(f"verify left untracked/modified files outside scope: {', '.join(verify_strays)}")
+    elif not verify_cmd and not args.skip_verify:
+        warnings.append("no Verify command declared for unit")
+
+    passed = len(errors) == 0
+    touched_final = unit_touched if is_parallel_wave else changed
+
+    def _apply_gate(st: dict[str, Any]) -> None:
+        cur_us = st["unit_states"].setdefault(uid, {})
+        cur_us["status"] = "done" if passed else "failed"
+        cur_us["touched_files"] = touched_final
+        cur_us["all_changed_since_marker"] = changed
+        cur_us["diff_path"] = diff_path
+        cur_us["verify_exit"] = verify_res["exit_code"] if verify_res else None
+        cur_us["verify_log"] = verify_res["log"] if verify_res else None
+        cur_us["errors"] = errors
+        cur_us["warnings"] = warnings
+        cur_us["checked_at"] = now_iso()
+
+    mutate_state(fdir, _apply_gate)
+
+    result = {
+        "unit": uid,
+        "status": "PASS" if passed else "FAIL",
+        "touched_files": touched_final,
+        "undeclared_files": undeclared,
+        "verify": verify_res,
+        "errors": errors,
+        "warnings": warnings,
+        "diff_path": diff_path,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if passed else 1
+
+    print(
+        f"IMPLEMENT-GATE: {'PASS' if passed else 'FAIL'} ({uid}, "
+        f"{len(touched_final)} files, {len(errors)} errors, {len(warnings)} warnings)"
+    )
+    for e in errors:
+        print(f"  ERROR: {e}")
+    for w in warnings:
+        print(f"  WARN:  {w}")
+    if verify_res:
+        print(f"  verify: exit={verify_res['exit_code']} log={verify_res['log']}")
+    return 0 if passed else 1
+
+
+def cmd_wave_gate(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    state = load_state(fdir)
+    if not state:
+        die("no build-state.json found; run `implement-tool prep` first")
+    repo = resolve_repo(fdir, args.repo or state.get("repo"))
+    wave_obj = next((w for w in state["waves"] if w["wave"] == args.wave), None)
+    if not wave_obj:
+        die(f"unknown wave {args.wave}")
+
+    wk = str(args.wave)
+    ws = state["wave_states"].setdefault(wk, {})
+    marker = args.marker or ws.get("marker")
+    if not marker:
+        # Fall back to first unit's marker
+        first_uid = wave_obj["units"][0]
+        marker = state["unit_states"].get(first_uid, {}).get("marker")
+    if not marker or not os.path.isfile(marker):
+        die(f"no marker found for wave {args.wave}; run `implement-tool mark --wave {args.wave}` first")
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # 1. Confirm all units in wave passed gate
+    not_done = [
+        uid for uid in wave_obj["units"] if state["unit_states"].get(uid, {}).get("status") != "done"
+    ]
+    if not_done:
+        errors.append(f"units in wave {args.wave} not done: {', '.join(not_done)}")
+
+    # 2. No-worker-commit check against wave base_head
+    base_head = ws.get("base_head")
+    cur_head = git_head(repo)
+    if base_head and cur_head and base_head != cur_head and ws.get("commit") != cur_head:
+        errors.append(
+            f"HEAD advanced unexpectedly during wave {args.wave} ({base_head[:10]} -> {cur_head[:10]})"
+        )
+
+    # 3. Cross-unit collision & wave actual-diff scope check
+    seen_owners: dict[str, str] = {}
+    wave_declared: set[str] = set()
+    for uid in wave_obj["units"]:
+        for f in state["units"][uid]["files"]:
+            if f in seen_owners and seen_owners[f] != uid:
+                errors.append(f"parallel file overlap on {f}: {seen_owners[f]} and {uid}")
+            seen_owners[f] = uid
+            wave_declared.add(f)
+
+    fprefix = feature_rel_prefix(repo, fdir)
+    changed = filter_non_feature_paths(plan_diff_changed_files(repo, marker), fprefix)
+    undeclared = sorted(f for f in changed if f not in wave_declared)
+    if undeclared and not args.allow_undeclared:
+        errors.append(f"wave {args.wave} touched undeclared files: {', '.join(undeclared)}")
+
+    # 4. Save cumulative wave diff & check comment ratio
+    wave_dir = os.path.join(fdir, "history", "implement", f"wave-{args.wave}")
+    os.makedirs(wave_dir, exist_ok=True)
+    diff_path = os.path.join(wave_dir, "diff.md")
+    with open(diff_path, "w", encoding="utf-8") as fh:
+        fh.write(plan_diff_patch(repo, marker, label=f"wave-{args.wave}"))
+
+    comment_flags = run_comment_ratio(repo, marker)
+    warnings.extend(f"comment-ratio: {ln}" for ln in comment_flags)
+
+    # 5. Optional integrated verify command
+    verify_res = None
+    if args.verify_cmd:
+        log_path = os.path.join(wave_dir, "verify.log")
+        verify_res = run_verify_command(args.verify_cmd, cwd=repo, log_path=log_path)
+        if verify_res["exit_code"] != 0:
+            errors.append(
+                f"integrated wave verify failed (exit {verify_res['exit_code']}): {args.verify_cmd}"
+            )
+
+    passed = len(errors) == 0
+    review_due = args.wave in state.get("review_checkpoints", [])
+
+    def _apply_wave_gate(st: dict[str, Any]) -> None:
+        cur_ws = st["wave_states"].setdefault(wk, {})
+        cur_ws["units"] = list(wave_obj["units"])
+        cur_ws["status"] = "done" if passed else "failed"
+        cur_ws["marker"] = marker
+        cur_ws["changed_files"] = changed
+        cur_ws["diff_path"] = diff_path
+        cur_ws["review_due"] = review_due
+        cur_ws["errors"] = errors
+        cur_ws["warnings"] = warnings
+        cur_ws["checked_at"] = now_iso()
+
+    mutate_state(fdir, _apply_wave_gate)
+
+    result = {
+        "wave": args.wave,
+        "status": "PASS" if passed else "FAIL",
+        "units": wave_obj["units"],
+        "changed_files": changed,
+        "diff_path": diff_path,
+        "review_due": review_due,
+        "commit_mode": state.get("commit_mode", "off"),
+        "verify": verify_res,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if passed else 1
+
+    print(
+        f"IMPLEMENT-WAVE-GATE: {'PASS' if passed else 'FAIL'} (wave-{args.wave}, "
+        f"{len(changed)} files, review_due={review_due}, {len(errors)} errors, {len(warnings)} warnings)"
+    )
+    for e in errors:
+        print(f"  ERROR: {e}")
+    for w in warnings:
+        print(f"  WARN:  {w}")
+    return 0 if passed else 1
+
+
+def cmd_commit_wave(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    state = load_state(fdir)
+    if not state:
+        die("no build-state.json found; run `implement-tool prep` first")
+    repo = resolve_repo(fdir, args.repo or state.get("repo"))
+    wk = str(args.wave)
+    ws = state["wave_states"].get(wk)
+    wave_obj = next((w for w in state["waves"] if w["wave"] == args.wave), None)
+    if not wave_obj or not ws:
+        die(f"unknown wave {args.wave}")
+
+    if ws.get("status") != "done":
+        die(f"wave {args.wave} has not passed wave-gate; refusing to commit", code=1)
+
+    branch = git_branch(repo)
+    if branch in PROTECTED_BRANCHES and not args.allow_main:
+        die(
+            f"refusing to commit on protected branch '{branch}' (use a feature branch or pass --allow-main)",
+            code=1,
+        )
+
+    marker = ws.get("marker")
+    if not marker or not os.path.isfile(marker):
+        die(f"missing wave {args.wave} marker", code=1)
+
+    fprefix = feature_rel_prefix(repo, fdir)
+    current_changed = set(filter_non_feature_paths(plan_diff_changed_files(repo, marker), fprefix))
+    verified_files = sorted(set(ws.get("changed_files", [])))
+    changed = [f for f in verified_files if f in current_changed]
+    if not changed:
+        die(f"no verified changed files to commit for wave {args.wave}", code=1)
+
+    feature_name = os.path.basename(fdir)
+    msg = (
+        args.message
+        or f"feat({feature_name}): implement wave {args.wave} ({', '.join(wave_obj['units'])})"
+    )
+    if AI_ATTRIBUTION_RE.search(msg):
+        die("commit message contains forbidden AI attribution", code=1)
+
+    # Stage ONLY the exact wave files, then commit --only so unrelated staged files stay untouched
+    add_p = run_cmd(["git", "-C", repo, "add", "-A", "--"] + changed)
+    if add_p.returncode != 0:
+        die(f"git add failed: {add_p.stderr.strip()}", code=1)
+
+    commit_p = run_cmd(["git", "-C", repo, "commit", "--only", "-m", msg, "--"] + changed)
+    if commit_p.returncode != 0:
+        die(f"git commit failed: {commit_p.stderr.strip() or commit_p.stdout.strip()}", code=1)
+
+    sha = git_head(repo)
+
+    def _apply_commit(st: dict[str, Any]) -> None:
+        cur_ws = st["wave_states"].setdefault(wk, {})
+        cur_ws["commit"] = sha
+        cur_ws["commit_message"] = msg
+        cur_ws["committed_files"] = changed
+
+    mutate_state(fdir, _apply_commit)
+
+    if args.json:
+        print(json.dumps({"wave": args.wave, "commit": sha, "files": changed, "message": msg}, indent=2))
+    else:
+        print(f"IMPLEMENT-COMMIT: wave-{args.wave} {sha[:10]} ({len(changed)} files) — {msg}")
+    return 0
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir) if args.feature_dir else None
+    if fdir and not os.path.isdir(fdir):
+        die(f"feature directory does not exist: {args.feature_dir}")
+    state = load_state(fdir) if fdir else None
+    repo = resolve_repo(fdir or os.getcwd(), args.repo or (state or {}).get("repo"))
+
+    cov_cmd, cov_source = resolve_coverage_cmd(repo, fdir, args.coverage_cmd)
+    if not cov_cmd:
+        msg = (
+            "no coverage_cmd configured (set --coverage-cmd, agora.json/agora.project.json "
+            "`coverage_cmd`, or EUREKA_COVERAGE_CMD in env/.env)"
+        )
+        if args.json:
+            print(json.dumps({"status": "SKIP", "reason": msg}, indent=2))
+        else:
+            print(f"IMPLEMENT-COVERAGE: SKIP ({msg})")
+        return 0 if args.allow_unconfigured else 2
+
+    repo_tag = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:12]
+    cov_dir = (
+        os.path.join(fdir, "history", "implement", "coverage")
+        if fdir
+        else os.path.join(tempfile.gettempdir(), f"eureka-implement-coverage-{repo_tag}")
+    )
+    os.makedirs(cov_dir, exist_ok=True)
+    marker = args.marker or os.path.join(cov_dir, "marker.json")
+
+    if args.mark or not os.path.isfile(marker):
+        plan_diff_mark(repo, marker)
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    fprefix = feature_rel_prefix(repo, fdir) if fdir else None
+    changed = filter_non_feature_paths(plan_diff_changed_files(repo, marker), fprefix)
+    patch_text = plan_diff_patch(repo, marker, label="coverage")
+
+    if args.tests_only:
+        non_test = [f for f in changed if not is_test_path(f)]
+        if non_test:
+            errors.append(
+                f"--tests-only violation (non-test files edited during coverage closure): {', '.join(non_test)}"
+            )
+
+    if not args.allow_ignore_pragmas:
+        for hit in find_coverage_ignore_pragmas(patch_text):
+            errors.append(f"coverage-ignore pragma added: {hit}")
+
+    log_path = os.path.join(cov_dir, "coverage.log")
+    cov_res = run_verify_command(cov_cmd, cwd=repo, log_path=log_path, timeout=args.timeout)
+    if cov_res["exit_code"] != 0:
+        errors.append(f"coverage command failed (exit {cov_res['exit_code']}): {cov_cmd}")
+
+    passed = len(errors) == 0
+    if fdir and state is not None:
+        def _apply_cov(st: dict[str, Any]) -> None:
+            st["coverage"] = {
+                "status": "pass" if passed else "fail",
+                "cmd": cov_cmd,
+                "source": cov_source,
+                "exit_code": cov_res["exit_code"],
+                "log": log_path,
+                "marker": marker,
+                "changed_files": changed,
+                "errors": errors,
+                "checked_at": now_iso(),
+            }
+        mutate_state(fdir, _apply_cov)
+
+    result = {
+        "status": "PASS" if passed else "FAIL",
+        "cmd": cov_cmd,
+        "source": cov_source,
+        "marker": marker,
+        "changed_files": changed,
+        "exit_code": cov_res["exit_code"],
+        "log": log_path,
+        "tail": cov_res["tail"],
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if passed else 1
+
+    print(
+        f"IMPLEMENT-COVERAGE: {'PASS' if passed else 'FAIL'} "
+        f"(exit={cov_res['exit_code']}, source={cov_source}, {len(errors)} errors)"
+    )
+    for e in errors:
+        print(f"  ERROR: {e}")
+    if not passed and cov_res["tail"]:
+        print("--- coverage output (tail) ---")
+        print(cov_res["tail"])
+    return 0 if passed else 1
+
+
+def cmd_ruling(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    state = load_state(fdir)
+    if not state:
+        die("no build-state.json found; run `implement-tool prep` first")
+    entry = {
+        "ts": now_iso(),
+        "unit": args.unit,
+        "decision": args.decision.strip(),
+        "why": args.why.strip(),
+        "cost_if_wrong": args.cost.strip(),
+    }
+
+    def _apply_ruling(st: dict[str, Any]) -> None:
+        st.setdefault("rulings", []).append(entry)
+
+    mutate_state(fdir, _apply_ruling)
+    if args.json:
+        print(json.dumps(entry, indent=2))
+    else:
+        print(
+            f"RULING [{args.unit}]: {entry['decision']} — {entry['why']} — cost if wrong: {entry['cost_if_wrong']}"
+        )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    state = load_state(fdir)
+    if not state:
+        die("no build-state.json found; run `implement-tool prep` first")
+
+    done_u = [u for u, s in state["unit_states"].items() if s.get("status") == "done"]
+    fail_u = [u for u, s in state["unit_states"].items() if s.get("status") == "failed"]
+    pend_u = [u for u in state["units"] if u not in done_u and u not in fail_u]
+    next_wave = next(
+        (w for w in state["waves"] if state["wave_states"].get(str(w["wave"]), {}).get("status") != "done"),
+        None,
+    )
+    commits = {
+        wk: ws["commit"][:10]
+        for wk, ws in state.get("wave_states", {}).items()
+        if ws.get("commit")
+    }
+
+    summary = {
+        "feature_dir": fdir,
+        "profile": state["profile"],
+        "dispatch_mode": state["dispatch_mode"],
+        "commit_mode": state["commit_mode"],
+        "done": sorted(done_u),
+        "failed": sorted(fail_u),
+        "pending": sorted(pend_u),
+        "next_wave": next_wave,
+        "commits": commits,
+        "rulings": state.get("rulings", []),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    print(
+        f"IMPLEMENT-STATUS: {len(done_u)}/{len(state['units'])} done "
+        f"(failed={len(fail_u)}, pending={len(pend_u)}) | profile={state['profile']}"
+    )
+    if next_wave:
+        print(f"  next:    Wave {next_wave['wave']} [{next_wave['mode']}]: {', '.join(next_wave['units'])}")
+    else:
+        print("  next:    all waves complete")
+    if commits:
+        print("  commits: " + ", ".join(f"wave-{k}={v}" for k, v in sorted(commits.items())))
+    if state.get("rulings"):
+        print(f"  rulings: {len(state['rulings'])} recorded")
+        for r in state["rulings"][-3:]:
+            print(f"    - [{r['unit']}] {r['decision']} ({r['why']})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="implement-tool", description="Deterministic wave implementation tool")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp = sub.add_parser("prep", help="Initialize or resume build-state.json from approved design/units")
+    sp.add_argument("--feature-dir", required=True)
+    sp.add_argument("--repo", default=None)
+    sp.add_argument("--profile", choices=PROFILES, default="balanced")
+    sp.add_argument("--commit", choices=COMMIT_MODES, default="off")
+    sp.add_argument("--only", default=None, help="Comma-separated unit IDs (e.g. unit-01,unit-02)")
+    sp.add_argument("--serial", action="store_true", help="Force sequential 1-unit waves")
+    sp.add_argument("--inline", action="store_true", help="Force inline dispatch mode")
+    sp.add_argument("--reset", action="store_true", help="Reset prior build-state.json progress")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_prep)
+
+    sm = sub.add_parser("mark", help="Record plan-diff marker and base HEAD for a unit or wave")
+    sm.add_argument("--feature-dir", required=True)
+    sm.add_argument("--repo", default=None)
+    sm.add_argument("--unit", default=None)
+    sm.add_argument("--wave", type=int, default=None)
+    sm.add_argument("--json", action="store_true")
+    sm.set_defaults(func=cmd_mark)
+
+    sg = sub.add_parser("gate", help="Run mechanical gate for a finished unit")
+    sg.add_argument("--feature-dir", required=True)
+    sg.add_argument("--repo", default=None)
+    sg.add_argument("--unit", required=True)
+    sg.add_argument("--marker", default=None)
+    sg.add_argument("--verify-cmd", default=None)
+    sg.add_argument("--skip-verify", action="store_true")
+    sg.add_argument("--allow-undeclared", action="store_true")
+    sg.add_argument("--allow-empty", action="store_true")
+    sg.add_argument("--strict-comments", action="store_true")
+    sg.add_argument("--allow-ignore-pragmas", action="store_true")
+    sg.add_argument("--json", action="store_true")
+    sg.set_defaults(func=cmd_gate)
+
+    sw = sub.add_parser("wave-gate", help="Verify all units in a wave passed with zero collisions")
+    sw.add_argument("--feature-dir", required=True)
+    sw.add_argument("--repo", default=None)
+    sw.add_argument("--wave", type=int, required=True)
+    sw.add_argument("--marker", default=None)
+    sw.add_argument("--verify-cmd", default=None)
+    sw.add_argument("--allow-undeclared", action="store_true")
+    sw.add_argument("--json", action="store_true")
+    sw.set_defaults(func=cmd_wave_gate)
+
+    sc = sub.add_parser("commit-wave", help="Path-scoped git commit for a verified wave")
+    sc.add_argument("--feature-dir", required=True)
+    sc.add_argument("--repo", default=None)
+    sc.add_argument("--wave", type=int, required=True)
+    sc.add_argument("--message", default=None)
+    sc.add_argument("--allow-main", action="store_true")
+    sc.add_argument("--json", action="store_true")
+    sc.set_defaults(func=cmd_commit_wave)
+
+    sv = sub.add_parser("coverage", help="Run project coverage command with anti-gaming checks")
+    sv.add_argument("--feature-dir", default=None)
+    sv.add_argument("--repo", default=None)
+    sv.add_argument("--coverage-cmd", default=None)
+    sv.add_argument("--marker", default=None)
+    sv.add_argument("--mark", action="store_true", help="Reset coverage diff marker before running")
+    sv.add_argument("--tests-only", action="store_true", help="Fail if non-test files changed since marker")
+    sv.add_argument("--allow-ignore-pragmas", action="store_true")
+    sv.add_argument("--allow-unconfigured", action="store_true", help="Exit 0 with SKIP if no coverage_cmd configured")
+    sv.add_argument("--timeout", type=int, default=300)
+    sv.add_argument("--json", action="store_true")
+    sv.set_defaults(func=cmd_coverage)
+
+    sr = sub.add_parser("ruling", help="Record a reversible decision/ruling in build-state.json")
+    sr.add_argument("--feature-dir", required=True)
+    sr.add_argument("--unit", required=True)
+    sr.add_argument("--decision", required=True)
+    sr.add_argument("--why", required=True)
+    sr.add_argument("--cost", required=True, help="Cost if wrong")
+    sr.add_argument("--json", action="store_true")
+    sr.set_defaults(func=cmd_ruling)
+
+    ss = sub.add_parser("status", help="Show compact resumable progress summary")
+    ss.add_argument("--feature-dir", required=True)
+    ss.add_argument("--json", action="store_true")
+    ss.set_defaults(func=cmd_status)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

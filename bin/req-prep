@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""
+req-prep — the plumbing of req-clarify in two calls, so the agent spends its turns on the ticket.
+
+  req-prep stage (--jira K | --file P | --text-file F | --ado URL [--file P]) [--root REPO]
+      Make docs/agora/.staging/<stamp>/ and store the source there.
+      Prints `STAGED <dir>` and one `SOURCE <path>` line per staged file.
+      Exit: 0 · 2 usage · 4 Jira fetch failed · 5 Azure DevOps needs the text pasted.
+
+  req-prep open --staging DIR --slug WORDS --kind feature|bug --size SIZE --size-by WHO
+                [--key KEY …] [--source-type prose|ticket|pm-ticket|prd] [--repo LABEL=PATH …]
+                [--profile fast|balanced|strict] [--second auto|on|off] [--reuse] [--accept-behind] [--root REPO]
+      Make (or resume) the feature folder, record the size and the repos, and start the second
+      reading in the background (auto: Standard and Large only). Marks intake step 5 done.
+      Writes the header of outputs/code_facts.md. Prints `FOLDER <dir>`, the scaffold lines,
+      `SIZE <size> · by <who>`, `FACTS <file>`, `SECOND <started|off>`, then the commands for the
+      later steps with the folder filled in.
+
+  req-prep commands --feature-dir F
+      Print those commands again (for a resumed run).
+      Exit: 0 · 2 usage · 10 the folder exists for other work (ask: --reuse or a new slug) ·
+      11 the branch is 30 or more commits behind (ask: update it, or --accept-behind) ·
+      other: the failing script's exit, with its message.
+"""
+import argparse, datetime, os, re, subprocess, sys
+
+BIN = os.path.dirname(os.path.abspath(__file__))
+SIZES = ("Quick", "Small", "Standard", "Large", "Bug")
+
+
+def run(args, cwd):
+    r = subprocess.run([os.path.join(BIN, args[0])] + args[1:], cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
+
+
+def fail(code, msg):
+    sys.stderr.write("req-prep: %s\n" % msg.strip())
+    sys.exit(code)
+
+
+def stage(a):
+    root = os.path.abspath(a.root)
+    d = os.path.join(root, "docs", "agora", ".staging", datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(d, exist_ok=True)
+    args = ["source-fetch", "--out", d]
+    for flag in ("jira", "file", "text_file", "ado"):
+        v = getattr(a, flag)
+        if v:
+            args += ["--" + flag.replace("_", "-"), v]
+    if len(args) == 3:
+        fail(2, "give --jira, --file, --text-file or --ado")
+    code, out, err = run(args, root)
+    if code:
+        if not os.listdir(d):
+            os.rmdir(d)
+        fail(code, err or out)
+    print("STAGED %s" % d)
+    for f in sorted(os.listdir(d)):
+        if re.match(r"source-\d+\.md$", f):
+            print("SOURCE %s" % os.path.join(d, f))
+
+
+def commands(f, second):
+    skel = os.path.join(os.path.dirname(BIN), "modules", "document", "standards", "brief", "skeleton.md")
+    q, b = os.path.join(f, "outputs", "questions.md"), os.path.join(f, "outputs", "requirement.md")
+    print("COMMANDS for this folder:")
+    for c in ([] if not second else ["second-analysis wait --feature-dir %s" % f]) + [
+        "code-facts --feature-dir %s next    # the next CF number; `check` validates the file" % f,
+        "qledger --file %s add --topic \"<2-3 words>\" --question \"<q>\" --recommended \"<rec>\" --affects \"<Scope | Done when | Risks>\" --kind user --group user --blocking" % q,
+        "qledger --file %s answer Q-N --answer \"<answer>\" --by \"user (round <n>)\"" % q,
+        "intake-state --feature-dir %s done 11    # after the last question round" % f,
+        "# the brief: copy %s to %s, then fill it" % (skel, b),
+        "doc-check --type brief --file %s && doc-store check --file %s" % (b, b),
+        "route-set --feature-dir %s --tier <tier> --by \"user (<chose the size | said yes to <tier>>)\" && workspace-stage --feature-dir %s" % (f, f),
+        "intake-state --feature-dir %s done 15" % f]:
+        print("  " + c)
+
+
+def opened(a):
+    root = os.path.abspath(a.root)
+    if a.size not in SIZES:
+        fail(2, "--size must be one of " + ", ".join(SIZES))
+    if (a.kind == "bug") != (a.size == "Bug"):
+        fail(2, "kind bug goes with size Bug, and size Bug with kind bug (got kind %s, size %s)" % (a.kind, a.size))
+    if a.size_by == "kind" and not (a.size == "Bug" and a.kind == "bug"):
+        fail(2, "--size-by kind is only for a bug of size Bug; otherwise ask the user")
+    code, out, err = run(["resolve-config", "--feature-dir", "docs/agora/.new", "--allow-missing-task", "--shell"], root)
+    m = re.search(r"^GIT_BASE_REF='?([^'\n]+)'?$", out, re.M)
+    raw_base = m.group(1) if m else "main"
+    base = raw_base if raw_base.startswith("origin/") else "origin/" + raw_base
+    args = ["workspace-scaffold", "--root", root, "--slug", a.slug, "--staging", os.path.abspath(a.staging),
+            "--base", base, "--kind", a.kind, "--source-type", a.source_type]
+    for k in a.key:
+        args += ["--key", k]
+    if a.reuse:
+        args.append("--reuse")
+    if a.accept_behind:
+        args.append("--accept-behind")
+    code, out, err = run(args, root)
+    sys.stdout.write(out)
+    if code:
+        fail(code, err or out)
+    m = re.search(r"^(?:CREATED|RESUMED) (\S+)", out, re.M)
+    if not m:
+        fail(1, "workspace-scaffold printed no folder")
+    f = m.group(1)
+    f = f if os.path.isabs(f) else os.path.join(root, f)
+    print("FOLDER %s" % f)
+    code, cur, _ = run(["intake-state", "--feature-dir", f, "size"], root)
+    if not cur.strip() or cur.strip() == "none":
+        by = {"user": "user", "tier": "user (--tier)", "kind": "user (reported a bug)"}[a.size_by]
+        code, out, err = run(["intake-state", "--feature-dir", f, "size-set", a.size, "--by", by], root)
+        if code:
+            fail(code, err or out)
+        print("SIZE %s · by %s" % (a.size, a.size_by))
+    else:
+        print("SIZE %s · kept from the folder" % cur.strip())
+    repos = [("primary", root)] + [tuple(r.split("=", 1)) for r in a.repo]
+    for label, path in repos:
+        args = ["repo-set", "--feature-dir", f, "--label", label, "--path", os.path.abspath(path)]
+        if subprocess.run(["git", "-C", os.path.abspath(path), "rev-parse", "--verify", "-q", base],
+                          capture_output=True).returncode == 0:
+            args += ["--base", base]
+        else:
+            print("NOTE %s: no %s, recorded without a base (freshness not checked)" % (label, base))
+        code, out, err = run(args, root)
+        if code:
+            fail(code, err or out)
+    cf = os.path.join(f, "outputs", "code_facts.md")
+    if not os.path.isfile(cf):
+        parts = []
+        for label, path in repos:
+            g = lambda *x: subprocess.run(["git", "-C", os.path.abspath(path)] + list(x), capture_output=True, text=True).stdout.strip()
+            parts.append("%s=%s @ %s (%s)" % (label, os.path.abspath(path), g("rev-parse", "--short", "HEAD") or "?",
+                                              g("rev-parse", "--abbrev-ref", "HEAD") or "?"))
+        os.makedirs(os.path.dirname(cf), exist_ok=True)
+        with open(cf, "w") as fh:
+            fh.write("# Code facts\n\nRepos: %s\n\n" % " · ".join(parts))
+        print("FACTS %s (header written; add one CF line per fact)" % cf)
+    sec_mode = a.second
+    if sec_mode is None:
+        sec_mode = {"fast": "off", "balanced": "auto", "strict": "on"}.get(a.profile, "auto")
+    second = sec_mode == "on" or (sec_mode == "auto" and a.size in ("Standard", "Large"))
+    if second:
+        args = ["second-analysis", "start", "--feature-dir", f]
+        for label, path in repos:
+            args += ["--repo", "%s=%s" % (label, os.path.abspath(path))]
+        code, out, err = run(args, root)
+        print("SECOND started" if code == 0 else "SECOND failed: %s" % (err or out).strip().splitlines()[-1])
+    else:
+        print("SECOND off")
+    run(["intake-state", "--feature-dir", f, "done", "5"], root)
+    commands(f, second)
+
+
+def main():
+    p = argparse.ArgumentParser(description="The plumbing of req-clarify in two calls.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("stage")
+    for flag in ("--jira", "--file", "--text-file", "--ado"):
+        s.add_argument(flag)
+    s.add_argument("--root", default=".")
+    o = sub.add_parser("open")
+    o.add_argument("--staging", required=True)
+    o.add_argument("--slug", required=True)
+    o.add_argument("--kind", required=True, choices=("feature", "bug"))
+    o.add_argument("--size", required=True)
+    o.add_argument("--size-by", required=True, choices=("user", "tier", "kind"),
+                   help="user: the user said it or answered; tier: --tier was passed; kind: a bug is size Bug")
+    o.add_argument("--key", action="append", default=[])
+    o.add_argument("--source-type", default="prose", choices=("prose", "ticket", "pm-ticket", "prd"))
+    o.add_argument("--repo", action="append", default=[])
+    o.add_argument("--profile", default="balanced", choices=("fast", "balanced", "strict"))
+    o.add_argument("--second", default=None, choices=("auto", "on", "off"))
+    o.add_argument("--reuse", action="store_true")
+    o.add_argument("--accept-behind", action="store_true")
+    o.add_argument("--root", default=".")
+    c = sub.add_parser("commands")
+    c.add_argument("--feature-dir", required=True)
+    a = p.parse_args()
+    if a.cmd == "commands":
+        f = os.path.abspath(a.feature_dir)
+        commands(f, os.path.isdir(os.path.join(f, "outputs", "second")))
+    else:
+        stage(a) if a.cmd == "stage" else opened(a)
+
+
+if __name__ == "__main__":
+    main()

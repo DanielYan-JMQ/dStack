@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# On PATH from the plugin's bin/. Runs the artifact-export skill's script from wherever the plugin is installed.
+exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/skills/artifact-export/scripts/export-artifact.sh" "$@"

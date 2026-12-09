@@ -1,0 +1,12 @@
+{
+  "_comment": "Named reviewers of the review module (review-round, review-run). Each maps to a run-model.sh preset in presets.json; write_preset is for the break lens (not built yet). claude-auto-* presets spend the company account first.",
+  "reviewers": {
+    "codex":  {"preset": "codex",              "write_preset": "codex-write"},
+    "fable":  {"preset": "claude-auto-fable",  "write_preset": "claude-auto-fable-write"},
+    "sonnet": {"preset": "claude-auto-sonnet", "write_preset": "claude-auto-sonnet-write"},
+    "opus":   {"preset": "claude-auto-opus",   "write_preset": "claude-auto-opus-write"}
+  },
+  "default_pair": ["opus", "fable"],
+  "_default_pair": "Replace per project or for every project with EUREKA_REVIEWERS_DEFAULT=a,b in the project's .env or the eureka-stack .env (the environment wins, then the project, then eureka-stack, then this list).",
+  "lens_defaults": {"security": ["codex"], "design": ["codex"], "builder": ["sonnet"]}
+}

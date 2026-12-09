@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""skill-lint — mechanical hygiene checker for SKILL.md files against modules/discipline/standard.md.
+
+Checks:
+  1. frontmatter    — valid YAML frontmatter with `name` (matching dir) and `description` <= 300 chars
+  2. lines          — SKILL.md <= 150 lines (warn > 100)
+  3. broken_refs    — referenced local modules/, skills/, docs/, prompts/, briefs/, templates/,
+                      references/, workflows/ .md files exist
+  4. hop_depth      — reference depth <= 1 (SKILL.md -> ref.md must not chain to another local .md)
+  5. shared_blocks  — no <!-- shared:NAME --> copy-pasted blocks in new skills
+  6. composed_skills — at most 3 other skills invoked/referenced per workflow
+
+Existing skills that predate modules/discipline/standard.md are ratcheted via --baseline <json>:
+they may shrink, never grow, and every new skill must pass all budgets cleanly.
+
+Usage:
+  skill-lint <skill-name | path/to/SKILL.md> [--root <repo>] [--json]
+  skill-lint --all [--root <repo>] [--baseline <json>] [--json]
+  skill-lint --write-baseline <json> [--root <repo>]
+
+Exit: 0 pass · 1 lint failure · 2 usage or missing target.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+WARN_LINES = 100
+MAX_LINES = 150
+MAX_DESC_CHARS = 300
+MAX_HOP_DEPTH = 1
+MAX_SHARED_BLOCKS = 0
+MAX_COMPOSED_SKILLS = 3
+
+FENCE_RE = re.compile(r"```.*?```", re.S)
+FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---(?:\n|$)", re.S)
+SHARED_RE = re.compile(r"^<!--\s*shared:([a-zA-Z0-9_-]+)\s*-->$", re.M)
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+?\.md)(?:#[^)]+)?\)")
+BACKTICK_MD_RE = re.compile(r"`([^`\s]+?\.md)`")
+
+EXPLICIT_PREFIXES = (
+    "modules/",
+    "skills/",
+    "docs/",
+    "prompts/",
+    "briefs/",
+    "templates/",
+    "references/",
+    "workflows/",
+    "./",
+    "../",
+)
+RUNTIME_PREFIXES = (
+    "docs/agora/",
+    "outputs/",
+    "inputs/",
+    "history/",
+    "plan/",
+    "stories/",
+)
+ACTION_RE = re.compile(r"\b(invoke|invokes|run|runs|call|calls|follow|dispatch|dispatches)\b", re.I)
+NEGATION_RE = re.compile(r"\b(never|must not|do not|don't|instead of|deprecated|not driven)\b", re.I)
+
+
+def find_repo_root(start):
+    cur = os.path.abspath(start)
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        if os.path.isdir(os.path.join(cur, "skills")) and os.path.isdir(os.path.join(cur, "bin")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+        cur = parent
+
+
+def parse_frontmatter(text):
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return None
+    raw = m.group(1)
+    data = {}
+    lines = raw.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        km = re.match(r"^([a-zA-Z0-9_-]+):\s*(.*)$", line)
+        if not km:
+            i += 1
+            continue
+        key, val = km.group(1), km.group(2).strip()
+        if val in (">", "|", ">-", "|-"):
+            block = []
+            i += 1
+            while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t") or lines[i] == ""):
+                block.append(lines[i].strip())
+                i += 1
+            data[key] = " ".join(x for x in block if x).strip()
+            continue
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        data[key] = val
+        i += 1
+    return data
+
+
+def strip_code_fences(text):
+    return FENCE_RE.sub("", text)
+
+
+def is_placeholder(path):
+    return any(ch in path for ch in ("<", ">", "*", "{", "}", "…", "$")) or "..." in path
+
+
+def is_runtime_path(path):
+    norm = path.lstrip("./")
+    return any(norm.startswith(p) for p in RUNTIME_PREFIXES)
+
+
+def extract_md_refs(text, file_path, root):
+    clean = strip_code_fences(text)
+    raw_refs = set()
+    for match in MD_LINK_RE.findall(clean):
+        if not match.startswith(("http://", "https://", "file://")):
+            raw_refs.add((match, True))
+    for match in BACKTICK_MD_RE.findall(clean):
+        if not match.startswith(("http://", "https://", "file://")):
+            raw_refs.add((match, False))
+
+    found_existing = []
+    broken = []
+    file_dir = os.path.dirname(os.path.abspath(file_path))
+    self_real = os.path.realpath(file_path)
+    seen_real = set()
+
+    for ref, is_md_link in sorted(raw_refs):
+        if is_placeholder(ref) or is_runtime_path(ref):
+            continue
+        explicit = is_md_link or ref.startswith(EXPLICIT_PREFIXES)
+        if not explicit:
+            continue
+        cands = [
+            os.path.normpath(os.path.join(file_dir, ref)),
+            os.path.normpath(os.path.join(root, ref)),
+        ]
+        hit = None
+        for c in cands:
+            if os.path.isfile(c):
+                hit = c
+                break
+        if hit:
+            r = os.path.realpath(hit)
+            if r != self_real and r not in seen_real:
+                seen_real.add(r)
+                found_existing.append((ref, hit))
+        else:
+            # Ignore external repo docs or templates like `docs/temp/` or `superpowers`
+            if "superpowers" not in ref and not ref.startswith("docs/temp/"):
+                broken.append(ref)
+    return found_existing, broken
+
+
+def compute_hop_chains(skill_path, hop1_refs, root):
+    chains = []
+    self_real = os.path.realpath(skill_path)
+    for ref1, path1 in hop1_refs:
+        try:
+            text1 = open(path1, encoding="utf-8").read()
+        except OSError:
+            continue
+        hop2_refs, _ = extract_md_refs(text1, path1, root)
+        rel1 = os.path.relpath(path1, root)
+        for ref2, path2 in hop2_refs:
+            r2 = os.path.realpath(path2)
+            if r2 == self_real:
+                continue
+            rel2 = os.path.relpath(path2, root)
+            if rel2.startswith(("skills/", "modules/", "docs/")):
+                chains.append(f"{rel1} -> {rel2}")
+    return sorted(set(chains))
+
+
+def count_composed_skills(text, self_name, known_skills):
+    clean = strip_code_fences(text)
+    called = set()
+    for s in re.findall(r"skills/([a-z0-9-]+)/SKILL\.md", clean):
+        if s != self_name and s in known_skills:
+            called.add(s)
+    for line in clean.splitlines():
+        if ACTION_RE.search(line) and not NEGATION_RE.search(line):
+            for s in re.findall(r"`/?eureka:([a-z0-9-]+)", line):
+                if s != self_name and s in known_skills:
+                    called.add(s)
+    return sorted(called)
+
+
+def lint_skill(skill_path, root, known_skills):
+    text = open(skill_path, encoding="utf-8").read()
+    lines = len(text.splitlines())
+    dir_name = os.path.basename(os.path.dirname(os.path.abspath(skill_path)))
+    fm = parse_frontmatter(text)
+
+    errors = []
+    warnings = []
+    metrics = {
+        "lines": lines,
+        "desc_chars": 0,
+        "hop_depth": 0,
+        "shared_blocks": 0,
+        "composed_skills": 0,
+        "broken_refs": 0,
+    }
+
+    if fm is None:
+        errors.append("missing YAML frontmatter (--- ... ---)")
+        desc = ""
+        disable_auto = False
+    else:
+        fm_name = fm.get("name", "")
+        if not fm_name:
+            errors.append("frontmatter missing `name`")
+        elif os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(skill_path)))) == "skills" and fm_name != dir_name:
+            errors.append(f"frontmatter name '{fm_name}' != directory '{dir_name}'")
+        desc = fm.get("description", "")
+        if not desc:
+            errors.append("frontmatter missing `description`")
+        metrics["desc_chars"] = len(desc)
+        disable_auto = fm.get("disable-model-invocation", "").lower() == "true"
+
+    hop1_refs, broken = extract_md_refs(text, skill_path, root)
+    chains = compute_hop_chains(skill_path, hop1_refs, root)
+    hop_depth = 2 if chains else (1 if hop1_refs else 0)
+    shared = SHARED_RE.findall(text)
+    composed = count_composed_skills(text, dir_name, known_skills)
+
+    metrics["hop_depth"] = hop_depth
+    metrics["shared_blocks"] = len(shared)
+    metrics["composed_skills"] = len(composed)
+    metrics["broken_refs"] = len(broken)
+
+    if WARN_LINES < lines <= MAX_LINES:
+        warnings.append(f"lines={lines} exceeds target {WARN_LINES} (hard limit {MAX_LINES})")
+    if lines > WARN_LINES and not disable_auto:
+        warnings.append("skill > 100 lines without `disable-model-invocation: true`")
+
+    is_runner = bool(re.search(r"^\*\*Level:\*\*\s*runner\b", text, re.M))
+
+    return {
+        "skill": dir_name,
+        "path": os.path.relpath(skill_path, root),
+        "metrics": metrics,
+        "is_runner": is_runner,
+        "disable_model_invocation": disable_auto,
+        "structural_errors": errors,
+        "warnings": warnings,
+        "broken_refs": broken,
+        "hop2_chains": chains,
+        "shared_blocks": shared,
+        "composed": composed,
+    }
+
+
+BUDGETS = {
+    "lines": MAX_LINES,
+    "desc_chars": MAX_DESC_CHARS,
+    "hop_depth": MAX_HOP_DEPTH,
+    "shared_blocks": MAX_SHARED_BLOCKS,
+    "composed_skills": MAX_COMPOSED_SKILLS,
+    "broken_refs": 0,
+}
+
+
+def evaluate_against_baseline(result, baseline_skills):
+    skill = result["skill"]
+    base = baseline_skills.get(skill, {}) if baseline_skills is not None else {}
+    failures = list(result["structural_errors"])
+    ratcheted = []
+    tighten = []
+
+    for key, limit in BUDGETS.items():
+        if key == "composed_skills" and result.get("is_runner"):
+            continue
+        val = result["metrics"][key]
+        if val > limit:
+            if baseline_skills is not None and key in base:
+                ceiling = base[key]
+                if val > ceiling:
+                    failures.append(f"{key}={val} grew above baseline {ceiling} (limit {limit})")
+                elif val < ceiling:
+                    ratcheted.append(f"{key}={val} (baseline {ceiling}, limit {limit})")
+                    tighten.append(f"{key}: {ceiling} -> {val}")
+                else:
+                    ratcheted.append(f"{key}={val} (baseline {ceiling}, limit {limit})")
+            else:
+                detail = ""
+                if key == "hop_depth" and result["hop2_chains"]:
+                    detail = f" ({result['hop2_chains'][0]})"
+                elif key == "broken_refs" and result["broken_refs"]:
+                    detail = f" ({', '.join(result['broken_refs'])})"
+                elif key == "composed_skills" and result["composed"]:
+                    detail = f" ({', '.join(result['composed'])})"
+                failures.append(f"{key}={val} exceeds limit {limit}{detail}")
+        elif baseline_skills is not None and key in base:
+            tighten.append(f"{key}: {base[key]} -> clean ({val})")
+
+    return failures, ratcheted, tighten
+
+
+def resolve_target(target, root):
+    if os.path.isfile(target):
+        return os.path.abspath(target)
+    cand = os.path.join(root, "skills", target, "SKILL.md")
+    if os.path.isfile(cand):
+        return cand
+    cand2 = os.path.join(target, "SKILL.md")
+    if os.path.isfile(cand2):
+        return os.path.abspath(cand2)
+    return None
+
+
+def main():
+    p = argparse.ArgumentParser(description="Lint SKILL.md files against modules/discipline/standard.md")
+    p.add_argument("target", nargs="?", help="Skill name or path to SKILL.md")
+    p.add_argument("--all", action="store_true", help="Lint every skills/*/SKILL.md")
+    p.add_argument("--root", default=None, help="Repository root")
+    p.add_argument("--baseline", default=None, help="JSON ratchet file for grandfathered skills")
+    p.add_argument("--write-baseline", default=None, help="Write baseline ratchet JSON and exit 0")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    args = p.parse_args()
+
+    if not args.all and not args.write_baseline and not args.target:
+        p.print_usage(sys.stderr)
+        return 2
+
+    root = os.path.abspath(args.root) if args.root else find_repo_root(args.target or os.getcwd())
+    skills_dir = os.path.join(root, "skills")
+    if not os.path.isdir(skills_dir):
+        print(f"error: skills directory not found under {root}", file=sys.stderr)
+        return 2
+
+    known_skills = {
+        d for d in os.listdir(skills_dir)
+        if os.path.isfile(os.path.join(skills_dir, d, "SKILL.md"))
+    }
+
+    if args.write_baseline:
+        baseline = {"budgets": BUDGETS, "skills": {}}
+        for name in sorted(known_skills):
+            res = lint_skill(os.path.join(skills_dir, name, "SKILL.md"), root, known_skills)
+            over = {k: v for k, v in res["metrics"].items() if v > BUDGETS[k]}
+            if over:
+                baseline["skills"][name] = over
+        with open(args.write_baseline, "w", encoding="utf-8") as fh:
+            json.dump(baseline, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        print(f"wrote {args.write_baseline}: {len(baseline['skills'])} ratcheted skills out of {len(known_skills)}")
+        return 0
+
+    baseline_skills = None
+    if args.baseline:
+        if not os.path.isfile(args.baseline):
+            print(f"error: baseline file not found: {args.baseline}", file=sys.stderr)
+            return 2
+        baseline_skills = json.load(open(args.baseline, encoding="utf-8")).get("skills", {})
+
+    if args.all:
+        targets = [os.path.join(skills_dir, name, "SKILL.md") for name in sorted(known_skills)]
+    else:
+        resolved = resolve_target(args.target, root)
+        if not resolved:
+            print(f"error: skill not found: {args.target}", file=sys.stderr)
+            return 2
+        targets = [resolved]
+
+    all_out = []
+    any_fail = False
+    for path in targets:
+        res = lint_skill(path, root, known_skills)
+        failures, ratcheted, tighten = evaluate_against_baseline(res, baseline_skills)
+        if failures:
+            any_fail = True
+        all_out.append({
+            **res,
+            "failures": failures,
+            "ratcheted": ratcheted,
+            "tighten": tighten,
+            "status": "fail" if failures else "ok",
+        })
+
+    if args.json:
+        print(json.dumps(all_out if args.all else all_out[0], indent=2))
+        return 1 if any_fail else 0
+
+    for item in all_out:
+        m = item["metrics"]
+        tag = "FAIL" if item["failures"] else "ok"
+        summary = (
+            f"{tag:4s} {item['skill']}: "
+            f"lines={m['lines']} desc={m['desc_chars']} hop={m['hop_depth']} "
+            f"shared={m['shared_blocks']} composed={m['composed_skills']} broken={m['broken_refs']}"
+        )
+        print(summary)
+        for f in item["failures"]:
+            print(f"      FAIL: {f}")
+        for w in item["warnings"]:
+            print(f"      WARN: {w}")
+        if not args.all:
+            if item["hop2_chains"]:
+                print(f"      chains: {', '.join(item['hop2_chains'][:3])}")
+            if item["composed"]:
+                print(f"      composed: {', '.join(item['composed'])}")
+            if item["shared_blocks"]:
+                print(f"      shared: {', '.join(item['shared_blocks'])}")
+        for t in item["tighten"]:
+            print(f"      TIGHTEN: {t}")
+
+    return 1 if any_fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

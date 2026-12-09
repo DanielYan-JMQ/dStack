@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""
+intake-state — the intake marker of a feature, kept in agora.json under its own keys.
+
+req-clarify (docs/requirement-module-design.md section 4) records the last step it finished
+in `intake_step` (5 folder open, 11 questions answered, 15 finished), and the question rounds in
+`intake_rounds`. A new run on the same folder
+starts at the step after the marker. `rewind` sets the marker back when new information arrives
+before the first sign-off. The `stage` key is not touched: route-set owns it.
+
+Usage:
+  intake-state --feature-dir D get                 prints the step (0 when the intake has not run)
+  intake-state --feature-dir D done N              marks step N finished. N must be the marker or
+                                                   higher; a lower N is refused (use rewind). Step 15
+                                                   is refused (exit 4) while outputs/requirement.md
+                                                   is missing or fails doc-check --type brief,
+                                                   or qledger gate fails (a blocking question open)
+  intake-state --feature-dir D rewind N            sets the marker back to a lower step N. The
+                                                   caller checks that no document is signed yet
+  intake-state --feature-dir D add-round           adds one question round; prints the new count
+  intake-state --feature-dir D rounds              prints the rounds used
+  intake-state --feature-dir D finished            exit 0 when the intake finished (step 15), else 1
+  intake-state --feature-dir D size                prints "<tier> · by <who>", or "none"
+  intake-state --feature-dir D size-set T --by WHO records the size (section 4.1 of the design):
+                                                   Quick, Small, Standard, Large or Bug. Only a
+                                                   person sets or changes it: --by must start with
+                                                   "you", "user" or "PM" (exit 3 otherwise)
+
+agora.json is changed under a lock file (agora.json.lock), through a temporary file, so two runs at
+the same time do not lose each other's keys.
+
+Exit: 0 ok · 1 not finished (finished only) · 2 usage, no agora.json, or agora.json not readable ·
+3 refused (size-set: --by is not a person) · 4 refused (done 15: the brief fails doc-check).
+"""
+import argparse
+import subprocess
+import datetime
+import fcntl
+import re
+import json
+import os
+import sys
+import tempfile
+
+LAST_STEP = 15
+SIZES = ["Quick", "Small", "Standard", "Large"]   # smallest first; Bug stands apart
+PERSON = re.compile(r"^(you|user|pm)(\s|\(|$)", re.I)
+
+
+def die(msg):
+    sys.stderr.write("intake-state: %s\n" % msg)
+    sys.exit(2)
+
+
+def read_json(p):
+    try:
+        with open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        die("cannot read %s: %s" % (p, e))
+    if not isinstance(data, dict):
+        die("%s does not hold a JSON object" % p)
+    return data
+
+
+def write_json(p, data):
+    fd, tmp = tempfile.mkstemp(prefix=".agora.", suffix=".tmp", dir=os.path.dirname(p) or ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, p)
+
+
+def as_int(data, key):
+    v = data.get(key, 0)
+    if isinstance(v, bool) or not isinstance(v, int):
+        die("agora.json key %s is %r, not a whole number" % (key, v))
+    return v
+
+
+def size_set(p, data, wanted, by):
+    names = {n.lower(): n for n in SIZES + ["Bug"]}
+    tier = names.get(wanted.strip().lower())
+    if not tier:
+        die("unknown size %r; the sizes are: %s" % (wanted, ", ".join(SIZES + ["Bug"])))
+    if not by.strip():
+        die("--by is empty")
+    old = data.get("size") if isinstance(data.get("size"), dict) else {}
+    prev = old.get("tier")
+    if not PERSON.match(by.strip()):
+        sys.stderr.write("intake-state: only a person sets or changes the size "
+                         "(--by must start with you, user or PM)\n")
+        return 3
+    data["size"] = {"tier": tier, "by": by.strip(),
+                    "at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+    if prev and prev != tier:
+        data["size"]["previous"] = prev
+    write_json(p, data)
+    print("%s · by %s%s" % (tier, by.strip(), " (was %s)" % prev if prev and prev != tier else ""))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="The intake marker of a feature.")
+    ap.add_argument("--feature-dir", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("get")
+    pd = sub.add_parser("done"); pd.add_argument("step", type=int)
+    pr = sub.add_parser("rewind"); pr.add_argument("step", type=int)
+    sub.add_parser("add-round"); sub.add_parser("rounds"); sub.add_parser("finished")
+    sub.add_parser("size")
+    ps = sub.add_parser("size-set"); ps.add_argument("tier"); ps.add_argument("--by", required=True)
+    a = ap.parse_args()
+    p = os.path.join(a.feature_dir, "agora.json")
+    if not os.path.isfile(p):
+        die("no agora.json in %s" % a.feature_dir)
+    lock = open(p + ".lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    data = read_json(p)
+    cur = as_int(data, "intake_step")
+    if a.cmd == "get":
+        print(cur)
+        return 0
+    if a.cmd == "finished":
+        return 0 if cur >= LAST_STEP else 1
+    if a.cmd == "rounds":
+        print(as_int(data, "intake_rounds"))
+        return 0
+    if a.cmd == "size":
+        z = data.get("size")
+        if z is not None and not isinstance(z, dict):
+            die("agora.json key size is %r, not an object" % (z,))
+        print("%s · by %s" % (z.get("tier"), z.get("by")) if z and z.get("tier") else "none")
+        return 0
+    if a.cmd == "size-set":
+        return size_set(p, data, a.tier, a.by)
+    if a.cmd == "add-round":
+        data["intake_rounds"] = as_int(data, "intake_rounds") + 1
+        write_json(p, data)
+        print(data["intake_rounds"])
+        return 0
+    n = a.step
+    if not 0 <= n <= LAST_STEP:
+        sys.stderr.write("intake-state: step must be 0..%d\n" % LAST_STEP)
+        return 2
+    if a.cmd == "done":
+        if n < cur:
+            sys.stderr.write("intake-state: step %d is before the marker %d; use rewind\n" % (n, cur))
+            return 2
+        if n == LAST_STEP:
+            brief = os.path.join(a.feature_dir, "outputs", "requirement.md")
+            if not os.path.isfile(brief):
+                sys.stderr.write("intake-state: no outputs/requirement.md; write the brief first\n")
+                return 4
+            chk = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "doc-check"),
+                                  "--type", "brief", "--file", brief], capture_output=True, text=True)
+            if chk.returncode != 0:
+                sys.stderr.write("intake-state: the brief fails doc-check; fix it, then mark step 15 again\n" + chk.stdout)
+                return 4
+            ledger = os.path.join(a.feature_dir, "outputs", "questions.md")
+            if os.path.isfile(ledger):
+                g = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "qledger"),
+                                    "--file", ledger, "gate"], capture_output=True, text=True)
+                if g.returncode != 0:
+                    sys.stderr.write("intake-state: a blocking question is still open or waiting for the PM; "
+                                     "the brief stays draft (report status stopped)\n" + g.stdout + g.stderr)
+                    return 4
+        data["intake_step"] = n
+    else:  # rewind
+        if n >= cur:
+            sys.stderr.write("intake-state: cannot rewind to step %d: the marker is at step %d; rewind only goes to a lower step\n" % (n, cur))
+            return 2
+        data["intake_step"] = n
+    write_json(p, data)
+    print(data["intake_step"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

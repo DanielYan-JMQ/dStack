@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""context-audit — mechanically validate the project context library against the repo.
+
+docs/agora/context/ is injected into every stage prompt as binding truth. In PROJ-57 it was
+wrong three times (a cited controller that does not exist, a line count off by 400, and a
+mandated file that the repo git-ignores) and cost three review rounds. This tool checks the
+cheap, mechanical claims so a human never has to:
+
+  1. path existence   — backticked tokens containing `/` must exist under --repo
+  2. line-count claims — `~N lines` / `(N lines)` on the same line as a path: compare wc -l,
+                         flag deviation > 10%
+  3. line cites        — `path:N` / `path:N-M` (optionally `:col`) must not point beyond EOF
+  4. git-ignored       — a context doc citing a git-ignored path is mandating the unsatisfiable
+  5. staleness         — if .context-verified exists and its sha != HEAD, say how far HEAD moved;
+                         a corrupt/unreadable stamp is treated as "no stamp" plus a NOTE, never a crash
+
+Bare filenames without a slash are NOT audited (too many false positives on prose like
+`agora.json`); this is a floor, not a ceiling.
+
+Usage:
+  context-audit --rules-dir <dir> [--repo <root>] [--json] [--strict] [--stamp]
+
+Exit: 0 clean or findings reported · 2 usage · 4 findings under --strict.
+--stamp (re)writes <rules-dir>/.context-verified = {"sha": HEAD, "clean": bool} after checking.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+CITE_RE = re.compile(r"^(?P<path>[^\s:`]+?):(?P<a>\d+)(?:-(?P<b>\d+))?(?::(?P<col>\d+))?$")
+COUNT_RE = re.compile(r"[~(]\s*([\d,]{2,7})\s*lines?\b")
+# A slash-command mention (`/agora`, `/eureka:tech-design`) — leading `/` + one dot-free,
+# slash-free name, optionally `:name` — is prose about a command, not a path.
+SLASH_COMMAND_RE = re.compile(r"^/[\w-]+(?::[\w-]+)?$")
+STAMP = ".context-verified"
+
+
+def _git(repo, *args):
+    try:
+        p = subprocess.run(["git", "-C", repo] + list(args),
+                           capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def looks_like_path(tok):
+    tok = tok.strip()
+    if not tok or " " in tok or tok.startswith(("http://", "https://", "$", "-", "@")):
+        return False
+    if any(c in tok for c in "*{}<>|()"):
+        return False
+    if SLASH_COMMAND_RE.match(tok):
+        return False
+    return "/" in tok.split(":")[0]
+
+
+def file_lines(path):
+    try:
+        with open(path, errors="replace") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return None
+
+
+def audit(rules_dir, repo):
+    findings = []
+    docs = [f for f in sorted(glob.glob(os.path.join(rules_dir, "**", "*.md"), recursive=True))]
+    cited_existing = set()
+    rules_abs = os.path.abspath(rules_dir)
+    for doc in docs:
+        rel_doc = os.path.relpath(doc, rules_dir)
+        try:
+            lines = open(doc, errors="replace").read().splitlines()
+        except OSError:
+            findings.append({"doc": rel_doc, "kind": "unreadable", "detail": "cannot read doc"})
+            continue
+        for ln, line in enumerate(lines, 1):
+            toks = [t for t in BACKTICK_RE.findall(line) if looks_like_path(t)]
+            for tok in toks:
+                m = CITE_RE.match(tok)
+                path = (m.group("path") if m else tok).rstrip("/")
+                ab = os.path.join(repo, path)
+                if not os.path.exists(ab):
+                    # Some docs cite a sibling relative to their OWN directory (e.g. a
+                    # rules-dir README pointing at `discovery/` or a sibling doc within
+                    # the rules dir), not relative to --repo. If it resolves there, it
+                    # is not missing.
+                    doc_rel_ab = os.path.join(os.path.dirname(doc), path)
+                    if os.path.exists(doc_rel_ab):
+                        ab = doc_rel_ab
+                    else:
+                        findings.append({"doc": rel_doc, "kind": "missing-path", "line": ln,
+                                         "detail": "%s does not exist under %s" % (path, repo)})
+                        continue
+                real_abs = os.path.abspath(ab)
+                repo_abs = os.path.abspath(repo)
+                # The rules dir itself is git-ignored BY DESIGN (setup's own Git-policy section
+                # mandates ignoring docs/agora/ before scaffolding) — a cite that resolves INSIDE
+                # the rules dir (whether directly, or via the doc-relative fallback above, e.g.
+                # a scaffold README pointing at `discovery/` or `tech-design/codebase_scan.md`)
+                # is not a mandate on an unsatisfiable git-ignored path; it is the library
+                # pointing at itself. Skip it for the git-ignored check below.
+                under_rules_dir = (real_abs == rules_abs or real_abs.startswith(rules_abs + os.sep))
+                if not under_rules_dir:
+                    if real_abs == repo_abs or real_abs.startswith(repo_abs + os.sep):
+                        cited_existing.add(os.path.relpath(real_abs, repo_abs))
+                    else:
+                        cited_existing.add(path)
+                if os.path.isfile(ab):
+                    n = file_lines(ab)
+                    if m and n is not None:
+                        hi = int(m.group("b") or m.group("a"))
+                        if hi > n:
+                            findings.append({"doc": rel_doc, "kind": "cite-beyond-eof", "line": ln,
+                                             "detail": "%s cited but file has %d lines" % (tok, n)})
+                    cm = COUNT_RE.search(line)
+                    if cm and n:
+                        claimed = int(cm.group(1).replace(",", ""))
+                        if abs(claimed - n) > 0.10 * n:
+                            findings.append({"doc": rel_doc, "kind": "count-mismatch", "line": ln,
+                                             "detail": "%s: doc claims ~%d lines, wc -l says %d"
+                                                       % (path, claimed, n)})
+    if cited_existing:
+        code, out = _git(repo, "check-ignore", "--", *sorted(cited_existing))
+        if code in (0, 1):  # 0 = some ignored, 1 = none ignored
+            for path in out.splitlines():
+                findings.append({"doc": "-", "kind": "git-ignored",
+                                 "detail": "%s is cited by the context but git-ignored — any rule"
+                                           " mandating changes to it is unsatisfiable" % path})
+    return findings
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Validate the project context library's mechanical claims against the repo.")
+    ap.add_argument("--rules-dir", required=True)
+    ap.add_argument("--repo", default=".", help="repo root the context describes (default: cwd)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--strict", action="store_true", help="exit 4 if there are findings")
+    ap.add_argument("--stamp", action="store_true",
+                    help="write <rules-dir>/%s = {sha, clean} after checking" % STAMP)
+    args = ap.parse_args()
+
+    rules = os.path.abspath(args.rules_dir)
+    repo = os.path.abspath(args.repo)
+    if not os.path.isdir(rules):
+        sys.stderr.write("context-audit: no such rules dir: %s\n" % rules)
+        return 2
+    md_files = glob.glob(os.path.join(rules, "**", "*.md"), recursive=True)
+    if not md_files:
+        sys.stderr.write("context-audit: no *.md under %s\n" % rules)
+        return 2
+
+    findings = audit(rules, repo)
+
+    head_rc, head = _git(repo, "rev-parse", "HEAD")
+    if head_rc != 0 or not head:
+        # A non-zero exit means there is no real HEAD sha (a commit-less repo, or not a git repo
+        # at all) — `git rev-parse HEAD` can still print something to stdout in that failure case
+        # (e.g. the literal string "HEAD", echoed back as part of its own usage message), so the
+        # exit code — not stdout truthiness — is what tells a real sha from garbage.
+        head = ""
+    stale_note = None
+    stamp_path = os.path.join(rules, STAMP)
+    if os.path.isfile(stamp_path):
+        stamped = ""
+        try:
+            data = json.load(open(stamp_path))
+            if not isinstance(data, dict):
+                raise ValueError("stamp is not a JSON object")
+            stamped = data.get("sha", "")
+            if not isinstance(stamped, str):
+                raise ValueError("stamp sha is not a string")
+        except (OSError, ValueError, AttributeError, TypeError):
+            # A corrupt or partially-written stamp is "no stamp", not a crash — but silent
+            # is this tool's enemy, so say so.
+            stale_note = ("stamp at %s is corrupt or unreadable — ignoring it; re-run with "
+                          "--stamp to refresh." % stamp_path)
+            stamped = ""
+        if stamped and head and stamped != head:
+            code, cnt = _git(repo, "rev-list", "--count", "%s..HEAD" % stamped)
+            moved = cnt if code == 0 and cnt else "?"
+            stale_note = ("context last verified at %s; HEAD has moved (%s commits since). "
+                          "Re-audit and re-stamp." % (stamped[:12], moved))
+
+    # Decide (and act on) --stamp BEFORE printing, so JSON mode can fold the outcome into the
+    # single main object instead of emitting a second bare JSON blob after it.
+    stamp_skipped = None
+    if args.stamp:
+        if head:
+            with open(stamp_path, "w") as fh:
+                json.dump({"sha": head, "clean": not findings}, fh)
+                fh.write("\n")
+        else:
+            stamp_skipped = ("--stamp skipped — could not resolve a real git HEAD sha under %s "
+                             "(not a git repository, or it has no commits yet); no stamp file "
+                             "was written." % repo)
+
+    if args.json:
+        print(json.dumps({"rules_dir": rules, "repo": repo, "findings": findings,
+                          "stale": stale_note, "head": head, "stamp_skipped": stamp_skipped},
+                          indent=2, sort_keys=True))
+    else:
+        for f in findings:
+            loc = "%s:%s" % (f["doc"], f["line"]) if f.get("line") else f["doc"]
+            print("FINDING [%s] %s — %s" % (f["kind"], loc, f["detail"]))
+        if stale_note:
+            print("NOTE: %s" % stale_note)
+        if findings:
+            print("context-audit: %d finding(s) across %d doc(s)"
+                  % (len(findings), len({f['doc'] for f in findings})))
+        else:
+            print("context-audit: clean — %d doc(s) checked" % len(md_files))
+        if stamp_skipped:
+            print("NOTE: %s" % stamp_skipped)
+
+    return 4 if (findings and args.strict) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

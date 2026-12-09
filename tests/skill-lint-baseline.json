@@ -1,0 +1,182 @@
+{
+  "budgets": {
+    "broken_refs": 0,
+    "composed_skills": 3,
+    "desc_chars": 300,
+    "hop_depth": 1,
+    "lines": 150,
+    "shared_blocks": 0
+  },
+  "skills": {
+    "archify": {
+      "desc_chars": 635
+    },
+    "artifact-export": {
+      "desc_chars": 493
+    },
+    "code-answer": {
+      "desc_chars": 655,
+      "lines": 229
+    },
+    "codex-review": {
+      "desc_chars": 422
+    },
+    "confluence-publish": {
+      "desc_chars": 379
+    },
+    "correct": {
+      "desc_chars": 619
+    },
+    "drive-maintain": {
+      "desc_chars": 434,
+      "hop_depth": 2
+    },
+    "drive-run": {
+      "desc_chars": 624,
+      "hop_depth": 2,
+      "lines": 159
+    },
+    "drive-setup": {
+      "desc_chars": 566,
+      "hop_depth": 2
+    },
+    "fix": {
+      "desc_chars": 413,
+      "lines": 399,
+      "shared_blocks": 6
+    },
+    "implement": {
+      "lines": 349,
+      "shared_blocks": 4
+    },
+    "jira-to-agora": {
+      "desc_chars": 396
+    },
+    "orchestrator": {
+      "composed_skills": 8
+    },
+    "prd-edd": {
+      "desc_chars": 565,
+      "hop_depth": 2,
+      "lines": 403,
+      "shared_blocks": 8
+    },
+    "prd-implement": {
+      "desc_chars": 526,
+      "lines": 564,
+      "shared_blocks": 10
+    },
+    "prd-init": {
+      "desc_chars": 415,
+      "lines": 154
+    },
+    "prd-plan": {
+      "desc_chars": 511,
+      "lines": 436,
+      "shared_blocks": 9
+    },
+    "prd-publish": {
+      "desc_chars": 520
+    },
+    "prd-refine": {
+      "desc_chars": 473,
+      "hop_depth": 2,
+      "lines": 506,
+      "shared_blocks": 9
+    },
+    "prd-stories": {
+      "desc_chars": 455,
+      "lines": 399,
+      "shared_blocks": 8
+    },
+    "prd-verify": {
+      "desc_chars": 563,
+      "lines": 305,
+      "shared_blocks": 6
+    },
+    "prd-verify-fix": {
+      "desc_chars": 546,
+      "lines": 384,
+      "shared_blocks": 4
+    },
+    "progress-integrate": {
+      "desc_chars": 470
+    },
+    "progress-verify": {
+      "desc_chars": 483
+    },
+    "prove-probe": {
+      "desc_chars": 652,
+      "hop_depth": 2,
+      "lines": 161
+    },
+    "record": {
+      "desc_chars": 552,
+      "hop_depth": 2
+    },
+    "record-archive": {
+      "hop_depth": 2
+    },
+    "reflect": {
+      "desc_chars": 476
+    },
+    "requirements": {
+      "lines": 219,
+      "shared_blocks": 2
+    },
+    "sdd-design": {
+      "desc_chars": 387,
+      "lines": 348,
+      "shared_blocks": 6
+    },
+    "sdd-implement": {
+      "desc_chars": 327,
+      "lines": 528,
+      "shared_blocks": 9
+    },
+    "sdd-init": {
+      "desc_chars": 312,
+      "lines": 173
+    },
+    "sdd-requirements": {
+      "desc_chars": 405,
+      "hop_depth": 2,
+      "lines": 368,
+      "shared_blocks": 5
+    },
+    "sdd-tasks": {
+      "desc_chars": 354,
+      "lines": 427,
+      "shared_blocks": 7
+    },
+    "sdd-verify": {
+      "desc_chars": 370,
+      "lines": 345,
+      "shared_blocks": 6
+    },
+    "sdd-verify-fix": {
+      "desc_chars": 474,
+      "lines": 360,
+      "shared_blocks": 4
+    },
+    "session-digest": {
+      "desc_chars": 505,
+      "hop_depth": 2
+    },
+    "setup": {
+      "desc_chars": 395
+    },
+    "tech-design": {
+      "lines": 249,
+      "shared_blocks": 4
+    },
+    "verify": {
+      "lines": 262,
+      "shared_blocks": 4
+    },
+    "verify-fix": {
+      "lines": 239,
+      "shared_blocks": 1
+    }
+  }
+}

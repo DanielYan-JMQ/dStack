@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""
+ledger — the round-over-round finding ledger for one stage (prd-* suite).
+
+Earlier suites fed round-2+ reviewers their whole previous review plus the whole draft, and relied
+on the reviewer to find its own old blockers in prose. Prompts grew every round, a skipped blocker
+went unnoticed, and "stagnation" was the orchestrator's judgment call. This tool reads the files a
+round already writes and keeps a ledger of every finding by its stable ID.
+
+Round folder: <stage-dir>/round-NN/ with
+  review_<a|b|c>.md   reviews. Finding lines:   - [B-4] [blocker] <title> — Where: … — Fix: …
+                      severities: P0 | P1 | P2 | P3 | question (the review module's scale);
+                      the older blocker | suggestion are still read
+                      Prior verdict lines:      - [B-1] RESOLVED|UNRESOLVED|WITHDRAWN — <note>
+                      Tail:                     VERDICT: … / BLOCKERS: <n>
+  changes.md          the author's answers:    - [B-1] FIXED|DISPUTED|NEEDS-USER — <note>
+
+Gating severities are blocker, P0 and P1. P2, suggestion and question never gate. Questions are
+still tracked (a reviewer must verdict them, the author must answer them).
+
+Every ingest REPLAYS rounds 1..N from disk, so re-running it is idempotent and the ledger can
+never drift from the files.
+
+Reported per round:
+  unverdicted  an open gating finding or question the reviewer did not verdict (it stays open)
+  unanswered   an open gating finding or question the author did not answer in changes.md
+  dispute      author said DISPUTED and the reviewer kept it UNRESOLVED; ESCALATE after 2 rounds
+  downgrade    a reviewer re-listed a prior finding at a lower severity (the original is kept)
+  no-evidence  a DISPUTED, WITHDRAWN or REFUTED line with no evidence. Evidence = a `file:line`, a
+               stable id (PRD-N, S-N.AC-M, API-N, DM-N, EV-N, CFG-N, FM-N, ST-N, Q-N), a document
+               source key with its place ("S2 @ 20:19", "S3: …"), a `§`
+               section, or a test result. Without it: a dispute does not count, a withdrawal or
+               refutation does not close the finding. (Forced agreement drops real bugs; making
+               every "I give in" and every "you are wrong" cite evidence keeps the loop honest.)
+  ESCALATE     immediately when the author disputes WITH evidence and the reviewer keeps it open
+               with only a concern (UNRESOLVED / UNRESOLVED-CONCERN); after 2 rounds when both
+               sides cite evidence (UNRESOLVED-EVIDENCE). A user decides — not another round.
+  late-minor   a NEW non-gating finding (suggestion / P2 / P3) raised in round 2+ — it goes to the
+               follow-ups, not to the author (late "find more" pressure mostly adds noise)
+  late-no-evidence  a NEW gating finding after that reviewer's first review that cites no location
+  needs-proof  a blocker or P1 whose `Proof: L1` or `L2` says no one walked or ran it. It is tracked
+               (verdicted, answered) but does NOT count toward GATE until the reviewer re-lists it at
+               L3 or higher. P0 always gates. Proof levels: L1 stated · L2 pointed at the line ·
+               L3 walked the failure path in the code · L4 ran it (a test, a command) · L5 reproduced
+               it in the running app.
+  no-proof     a NEW gating finding with no `Proof: L<n>`. It counts (fail closed) AND makes the review
+               MALFORMED (exit 5): re-run that reviewer once, so leaving the level out never pays.
+               A needs-proof finding is never escalated: it does not gate, so it cannot stop a stage
+               (nor can STAGNATION fire in a round whose gate passes).
+               Note: re-ingesting ROUND 1 of a feature reviewed before proof levels existed exits 5;
+               round 2+ of such a feature is not affected (only new findings need a level).
+  ("round 2+" everywhere here means: after the reviewer's FIRST review — a round with no review, such
+  as a Q&A pass or a mechanical bounce, never makes the next review "late", and stagnation compares
+  only rounds that had reviews)
+  decisions.md  the orchestrator records the user's call on an escalated finding:
+                  - [B-3] USER-WITHDRAWN — <note>   closes it (status user-closed)
+                  - [B-3] USER-KEEP — <note>        keeps it open; it is never escalated again
+  tail mismatch  the review's BLOCKERS: line differs from the ledger's open gating count
+  STAGNATION   the metric (gating count, or weighted score with --metric score) did not go down
+               over the last W rounds (--window, default 2)
+
+Usage:
+  ledger --stage-dir history/refine ingest --round 3 [--json] [--window 2] [--metric count|score]
+  ledger --stage-dir history/refine packet --for B|C|D|A|author [--inline]
+  ledger --stage-dir history/refine status [--json]
+
+The last line of `ingest` / `status` is `GATE: pass` or `GATE: fail <n> (<why>)`. Callers decide on
+that line alone — never on a review's VERDICT word.
+Exit: 0 ok · 2 usage / missing round · 4 STAGNATION or an ESCALATE-level dispute (the caller
+stops the loop and reports) · 5 MALFORMED review lines (kept fail-closed; re-run that reviewer once).
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+GATING = {"blocker", "P0", "P1"}
+TRACKED = GATING | {"question"}          # must be verdicted by the reviewer and answered by the author
+WEIGHT = {"P0": 100, "P1": 10, "P2": 1, "blocker": 10}
+RANK = {"P0": 3, "P1": 2, "blocker": 2, "P2": 1, "question": 1, "suggestion": 0, "P3": 0}
+SEV_NORM = {"blocker": "blocker", "suggestion": "suggestion", "question": "question",
+            "p0": "P0", "p1": "P1", "p2": "P2", "p3": "P3"}
+
+FINDING_RE = re.compile(r"^\s*[-*]\s*\**\[(?P<id>[A-Z]-\d+)\]\**\s*\[\s*(?P<sev>[A-Za-z0-9 -]+?)\s*\]\s*(?P<text>.*)$")
+ANY_ID_LINE_RE = re.compile(r"^\s*[-*]\s*\**\[[A-Z]-\d+\]")
+VERDICT_RE = re.compile(r"^\s*[-*]\s*\**\[(?P<id>[A-Z]-\d+)\]\**\s*(?P<v>RESOLVED|UNRESOLVED-EVIDENCE|UNRESOLVED-CONCERN|UNRESOLVED|WITHDRAWN|REFUTED)(?![A-Z-])\s*[—:-]*\s*(?P<text>.*)$")
+EVIDENCE_RE = re.compile(
+    r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+"                                  # path/file.ext:line
+    r"|\b(?:PRD-\d+|S-\d+(?:\.AC-\d+)?|API-\d+|DM-\d+|EV-\d+|CFG-\d+|FM-\d+|ST-(?:fix-)?\d+|Q-\d+)\b"
+    r"|\bS\d+\b(?=\s*(?:@|§|:|,|\s(?:chat|doc|line|turn)))"   # a document source key with its place: "S2 @ 20:19"
+    r"|§\s*\d"
+    r"|\btests?\b[^.]*\b(?:pass(?:es|ed)?|fail(?:s|ed|ing)?)\b", re.I)
+
+
+def has_evidence(text):
+    return bool(EVIDENCE_RE.search(text or ""))
+RESPONSE_RE = re.compile(r"^\s*[-*]\s*\**\[(?P<id>[A-Z]-\d+)\]\**\s*(?P<v>FIXED|DISPUTED|NEEDS-USER)\b\s*[—:-]*\s*(?P<text>.*)$")
+DECISION_RE = re.compile(r"^\s*[-*]\s*\**\[(?P<id>[A-Z]-\d+)\]\**\s*(?P<v>USER-WITHDRAWN|USER-KEEP)\b\s*[—:-]*\s*(?P<text>.*)$")
+REVIEW_FILE_RE = re.compile(r"^review_(?P<who>[abcd])\.md$")
+TAIL_V_RE = re.compile(r"^VERDICT:\s*(.+?)\s*$")
+TAIL_B_RE = re.compile(r"^BLOCKERS:\s*(\d+)")
+# Only the field form counts: "— Proof: L3 …" (or the line's start). A "proof:" inside free text, a bare
+# number, or a range like "L2-L3" is no level, so the finding counts (fail closed, never fail open).
+PROOF_RE = re.compile(r"(?:^|—|–|--|\s-\s|\|)\s*`?\*{0,2}Proof:\*{0,2}\s*L([1-5])(?![\d]|-L)", re.I)
+PROOF_GATED = {"blocker", "P1"}          # P0 always gates, whatever its proof level
+
+
+def proof_of(text):
+    levels = [int(x) for x in PROOF_RE.findall(text or "")]
+    return max(levels) if levels else None
+
+
+def counts(f):
+    """Does this open finding count toward GATE? Gating severity, and not a blocker/P1 at L1-L2."""
+    if f["severity"] not in GATING:
+        return False
+    return not (f["severity"] in PROOF_GATED and f.get("proof") in (1, 2))
+
+
+def round_dir(stage_dir, n):
+    return os.path.join(stage_dir, "round-%02d" % n)
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read().splitlines()
+
+
+def parse_review(path):
+    """findings, verdicts, VERDICT, BLOCKERS, malformed lines.
+
+    Fail closed: a finding with an unknown severity word is kept as a `blocker` (and reported), and
+    any `- [X-N] …` line that is neither a finding nor a verdict is reported as malformed — a
+    reviewer's blocker must never disappear because of a typo."""
+    findings, verdicts, verdict, tail, malformed = [], [], None, None, []
+    for line in read_lines(path):
+        m = VERDICT_RE.match(line)
+        if m:
+            verdicts.append((m.group("id"), m.group("v"), m.group("text").strip()))
+            continue
+        m = FINDING_RE.match(line)
+        if m:
+            sev = SEV_NORM.get(m.group("sev").strip().lower())
+            if not sev:
+                malformed.append("%s: unknown severity [%s] — counted as blocker" % (m.group("id"), m.group("sev")))
+                sev = "blocker"
+            findings.append((m.group("id"), sev, m.group("text").strip()))
+            continue
+        if ANY_ID_LINE_RE.match(line):
+            malformed.append("unparsed line: %s" % line.strip()[:100])
+            continue
+        m = TAIL_V_RE.match(line.strip())
+        if m:
+            verdict = m.group(1)
+        m = TAIL_B_RE.match(line.strip())
+        if m:
+            tail = int(m.group(1))
+    return findings, verdicts, verdict, tail, malformed
+
+
+def parse_changes(path):
+    out = []
+    if not os.path.isfile(path):
+        return None
+    for line in read_lines(path):
+        m = RESPONSE_RE.match(line)
+        if m:
+            out.append((m.group("id"), m.group("v"), m.group("text").strip()))
+    return out
+
+
+def replay(stage_dir, upto, window, metric):
+    L = {"findings": {}, "rounds": {}}
+    F = L["findings"]
+    first_review = {}      # reviewer -> the first round that has its review file
+    review_rounds = []     # rounds that had at least one review (stagnation only looks at these)
+    for n in range(1, upto + 1):
+        rd = round_dir(stage_dir, n)
+        if not os.path.isdir(rd):
+            raise FileNotFoundError(rd)
+        notes = {"unverdicted": [], "unanswered": [], "dispute": [], "escalate": [],
+                 "downgrade": [], "tail_mismatch": [], "warnings": [], "no_evidence": [],
+                 "late_minor": [], "late_no_evidence": [], "malformed": [], "missing_review": [],
+                 "needs_proof": [], "no_proof": []}
+        open_before = {fid for fid, f in F.items() if f["status"] == "open"}
+
+        # 1. author responses (claims only: status changes come from the reviewer)
+        changes = parse_changes(os.path.join(rd, "changes.md"))
+        responded = set()
+        for fid, v, text in (changes or []):
+            if fid not in F:
+                notes["warnings"].append("changes.md answers unknown finding %s" % fid)
+                continue
+            ev = has_evidence(text)
+            F[fid]["responses"].append({"round": n, "kind": v, "text": text, "evidence": ev})
+            responded.add(fid)
+            if v == "DISPUTED" and not ev:
+                notes["no_evidence"].append("%s DISPUTED (author) — does not count as a dispute" % fid)
+        if n > 1 and changes is None and any(F[f]["severity"] in TRACKED for f in open_before):
+            notes["warnings"].append("no changes.md in round %d — the author answered nothing" % n)
+
+        # 2. reviews
+        reviews = {}
+        for fn in sorted(os.listdir(rd)):
+            m = REVIEW_FILE_RE.match(fn)
+            if not m:
+                continue
+            who = m.group("who").upper()
+            findings, verdicts, verdict, tail, bad = parse_review(os.path.join(rd, fn))
+            notes["malformed"] += ["review_%s.md %s" % (who.lower(), b) for b in bad]
+            first_review.setdefault(who, n)
+            touched = set()
+            # findings BEFORE verdicts: a finding the cli wrapper refuted in this same file (a
+            # `REFUTED` line under Prior findings) must exist before its verdict is applied
+            for fid, sev, text in findings:
+                if not fid.startswith(who + "-"):
+                    notes["warnings"].append("%s raised %s with another reviewer's prefix" % (who, fid))
+                if fid in F:
+                    f = F[fid]
+                    touched.add(fid)
+                    if RANK.get(sev, 0) < RANK.get(f["severity"], 0):
+                        notes["downgrade"].append("%s %s -> %s" % (fid, f["severity"], sev))
+                    p = proof_of(text)
+                    if RANK.get(sev, 0) > RANK.get(f["severity"], 0):
+                        if sev in GATING and f["severity"] not in GATING:
+                            f["proof"] = p      # a new gating claim needs its own level, not the P2's
+                        f["severity"] = sev
+                    if p is not None and (f.get("proof") is None or p > f["proof"]):
+                        f["proof"] = p
+                    if f["status"] != "open":
+                        notes["warnings"].append("%s re-opened by %s" % (fid, who))
+                    f["status"], f["closed"] = "open", None
+                    f["verdicts"].append({"round": n, "verdict": "UNRESOLVED", "text": "re-listed: " + text})
+                else:
+                    status = "open"
+                    later = n > first_review.get(who, n)     # "late" = after THIS reviewer's first review
+                    if later and sev in ("suggestion", "P2", "P3"):
+                        status = "late-minor"
+                        notes["late_minor"].append("%s → follow-ups (new %s in round %d)" % (fid, sev, n))
+                    elif later and sev in GATING and not has_evidence(text):
+                        notes["late_no_evidence"].append("%s — a new %s in round %d must cite a location"
+                                                         % (fid, sev, n))
+                    F[fid] = {"reviewer": fid.split("-")[0], "severity": sev, "text": text,
+                              "opened": n, "status": status, "closed": None, "proof": proof_of(text),
+                              "responses": [], "verdicts": [], "dispute_rounds": 0}
+            for fid, v, text in verdicts:
+                if fid not in F:
+                    notes["warnings"].append("%s verdicts unknown finding %s" % (who, fid))
+                    continue
+                if F[fid]["reviewer"] != who:
+                    notes["warnings"].append("%s verdicts %s, which belongs to %s — ignored"
+                                             % (who, fid, F[fid]["reviewer"]))
+                    continue
+                ev = has_evidence(text)
+                F[fid]["verdicts"].append({"round": n, "verdict": v, "text": text, "evidence": ev})
+                p = proof_of(text)
+                if v.startswith("UNRESOLVED") and p is not None and (F[fid].get("proof") is None or p > F[fid]["proof"]):
+                    F[fid]["proof"] = p     # the reviewer showed it at a higher level in its verdict
+                touched.add(fid)
+                if v in ("WITHDRAWN", "REFUTED") and not ev:
+                    notes["no_evidence"].append("%s %s (%s) — stays open" % (fid, v, who))
+                    F[fid]["status"] = "open"
+                elif v in ("RESOLVED", "WITHDRAWN", "REFUTED"):
+                    F[fid]["status"] = {"RESOLVED": "resolved", "WITHDRAWN": "withdrawn",
+                                        "REFUTED": "refuted"}[v]
+                    F[fid]["closed"] = n
+                else:
+                    F[fid]["status"] = "open"
+            # unverdicted: this reviewer's tracked findings open before the round, not touched now
+            for fid in sorted(open_before):
+                f = F[fid]
+                if f["reviewer"] == who and f["severity"] in TRACKED and fid not in touched:
+                    notes["unverdicted"].append(fid)
+            gating_open = sum(1 for f in F.values()
+                              if f["reviewer"] == who and f["status"] == "open" and counts(f))
+            if tail is not None and tail != gating_open:
+                notes["tail_mismatch"].append("%s (BLOCKERS: %d, ledger %d)" % (who, tail, gating_open))
+            if tail is None or verdict is None:
+                notes["warnings"].append("review_%s.md has no VERDICT:/BLOCKERS: tail — never an approval"
+                                         % who.lower())
+            reviews[who] = {"verdict": verdict, "blockers_tail": tail, "gating_open": gating_open}
+
+        # a reviewer with open tracked findings that wrote no review this round (a crashed dispatch?)
+        for who in sorted({F[f]["reviewer"] for f in open_before if F[f]["severity"] in TRACKED}):
+            if who not in reviews:
+                notes["missing_review"].append(who)
+
+        # 3. unanswered (only when the author had a chance: round 2+)
+        if n > 1:
+            for fid in sorted(open_before):
+                if F[fid]["severity"] in TRACKED and fid not in responded:
+                    notes["unanswered"].append(fid)
+
+        # 3b. the user's decisions on escalated findings (written by the orchestrator to decisions.md)
+        dec_path = os.path.join(rd, "decisions.md")
+        if os.path.isfile(dec_path):
+            for line in read_lines(dec_path):
+                m = DECISION_RE.match(line)
+                if not m or m.group("id") not in F:
+                    continue
+                f = F[m.group("id")]
+                f["user_decision"] = {"round": n, "decision": m.group("v"), "text": m.group("text").strip()}
+                if m.group("v") == "USER-WITHDRAWN":
+                    f["status"], f["closed"] = "user-closed", n
+
+        # 4. disputes (a finding the user has decided on is never escalated again)
+        for fid, f in F.items():
+            if f.get("user_decision"):
+                continue
+            if f["severity"] in GATING and not counts(f):
+                continue    # a needs-proof lead never escalates: it does not gate, so it cannot stop the stage
+            disputed_now = any(r["round"] == n and r["kind"] == "DISPUTED" and r.get("evidence")
+                               for r in f["responses"])
+            kept = [v for v in f["verdicts"] if v["round"] == n and v["verdict"].startswith("UNRESOLVED")]
+            if not (disputed_now and kept and f["status"] == "open"):
+                continue
+            v = kept[-1]
+            f["dispute_rounds"] += 1
+            notes["dispute"].append("%s (%d round%s)" % (fid, f["dispute_rounds"],
+                                                          "" if f["dispute_rounds"] == 1 else "s"))
+            # a plain UNRESOLVED that cites evidence answers like UNRESOLVED-EVIDENCE
+            if v["verdict"] == "UNRESOLVED-CONCERN" or not v.get("evidence"):
+                notes["escalate"].append(fid + " — the author cited evidence; the reviewer answered with a concern only")
+            elif f["dispute_rounds"] >= 2:
+                notes["escalate"].append(fid + " — evidence on both sides for 2 rounds")
+
+        if reviews:
+            review_rounds.append(n)
+        for fid, f in sorted(F.items(), key=lambda kv: id_key(kv[0])):
+            if f["status"] != "open" or f["severity"] not in GATING:
+                continue
+            if not counts(f):
+                notes["needs_proof"].append("%s [%s] at L%d — tracked, does not gate until shown at L3+"
+                                            % (fid, f["severity"], f["proof"]))
+            elif f.get("proof") is None and f["opened"] == n:
+                notes["no_proof"].append("%s [%s] has no Proof: L<n> — counted (fail closed)" % (fid, f["severity"]))
+                # a missing level must not be a way to keep a finding gating: bounce the review once
+                notes["malformed"].append("review_%s.md %s: gating finding without Proof: L<n>"
+                                          % (f["reviewer"].lower(), fid))
+        total = sum(1 for f in F.values() if f["status"] == "open" and counts(f))
+        score = sum(WEIGHT.get(f["severity"], 0) for f in F.values()
+                    if f["status"] == "open" and (counts(f) or f["severity"] not in GATING))
+        why = []
+        if total:
+            why.append("%d open gating" % total)
+        if notes.get("malformed"):
+            why.append("malformed review")
+        if notes.get("missing_review") or any(i["verdict"] is None or i["blockers_tail"] is None
+                                              for i in reviews.values()) or not reviews:
+            why.append("missing review or tail")
+        gate = "pass" if not why else "fail %d (%s)" % (total, ", ".join(why))
+        # stagnation compares ALL open gating findings, leads included: promoting a lead to L3 must
+        # not look like a new blocker, and the gate total alone would jump when it does
+        raw_total = sum(1 for f in F.values() if f["status"] == "open" and f["severity"] in GATING)
+        raw_score = sum(WEIGHT.get(f["severity"], 0) for f in F.values() if f["status"] == "open")
+        L["rounds"][str(n)] = {"gate": gate, "reviews": reviews, "gating_open_total": total, "score": score,
+                               "stag_total": raw_total, "stag_score": raw_score,
+                               "notes": notes}
+
+    # stagnation over the last `window` rounds
+    key = "stag_score" if metric == "score" else "stag_total"
+    stagnation = False
+    # only rounds that had reviews count: a Q&A pass or a mechanical bounce has no review to compare
+    if review_rounds and review_rounds[-1] == upto and len(review_rounds) > window:
+        now = L["rounds"][str(review_rounds[-1])][key]
+        then = L["rounds"][str(review_rounds[-1 - window])][key]
+        # a round whose gate passes is never stagnant: leads alone must not stop a converged stage
+        gating_now = L["rounds"][str(review_rounds[-1])]["gating_open_total"]
+        stagnation = gating_now > 0 and now > 0 and now >= then
+    L["stagnation"] = stagnation
+    L["metric"] = "score" if metric == "score" else "gating_open_total"    # the name the report prints
+    L["window"] = window
+    L["round"] = upto
+    return L
+
+
+def id_key(fid):
+    who, num = fid.split("-", 1)
+    return (who, int(num))
+
+
+def next_id(F, who):
+    nums = [int(fid.split("-")[1]) for fid in F if fid.split("-")[0] == who]
+    return "%s-%d" % (who, (max(nums) if nums else 0) + 1)
+
+
+def print_summary(stage_dir, L):
+    n = L["round"]
+    r = L["rounds"][str(n)]
+    print("ledger: %s round %d" % (os.path.basename(os.path.normpath(stage_dir)), n))
+    for who, info in sorted(r["reviews"].items()):
+        new = [fid for fid, f in L["findings"].items() if f["reviewer"] == who and f["opened"] == n]
+        closed = [fid for fid, f in L["findings"].items() if f["reviewer"] == who and f["closed"] == n]
+        print("  %s: VERDICT %s · open gating %d (tail %s) · new %d · closed %d"
+              % (who, info["verdict"] or "MISSING", info["gating_open"],
+                 "-" if info["blockers_tail"] is None else info["blockers_tail"], len(new), len(closed)))
+    prev = L["rounds"].get(str(n - 1))
+    print("  total open gating: %d%s · score %d" % (
+        r["gating_open_total"], "" if not prev else " (round %d: %d)" % (n - 1, prev["gating_open_total"]),
+        r["score"]))
+    notes = r["notes"]
+    for key, label in (("unverdicted", "WARNING unverdicted"), ("unanswered", "WARNING unanswered"),
+                       ("downgrade", "WARNING downgrade"), ("tail_mismatch", "WARNING tail mismatch"),
+                       ("no_evidence", "WARNING no-evidence"), ("late_no_evidence", "WARNING late-no-evidence"),
+                       ("late_minor", "late-minor"), ("dispute", "dispute"),
+                       ("needs_proof", "needs-proof"), ("no_proof", "WARNING no-proof")):
+        for item in notes.get(key, []):
+            print("  %s: %s" % (label, item))
+    for w in notes["warnings"]:
+        print("  WARNING: %s" % w)
+    for who in notes.get("missing_review", []):
+        print("  WARNING: no review from %s in round %d, but it has open findings — re-dispatch it" % (who, n))
+    for item in notes.get("malformed", []):
+        print("  MALFORMED %s — re-run that reviewer once with a reminder of the grammar" % item)
+    for item in notes["escalate"]:
+        print("  ESCALATE: %s; ask the user to decide" % item)
+    if L["stagnation"]:
+        print("  STAGNATION: %s did not go down over the last %d rounds — stop and report"
+              % (L["metric"], L["window"]))
+    # The ONE line a loop reads to decide "another round or done". It comes from the open gating
+    # count, never from a review's VERDICT word: a reviewer can write "NEEDS REVISION" with zero
+    # gating findings (PROJ-316 ST-2), and that must not buy another round.
+    print("GATE: %s" % r["gate"])
+
+
+def finding_block(fid, f):
+    lvl = "" if f.get("proof") is None else "(now L%d) " % f["proof"]
+    lines = ["- [%s] [%s] %s%s" % (fid, f["severity"], lvl, f["text"])]
+    for resp in f["responses"][-2:]:
+        lines.append("  - author (round %d): %s — %s" % (resp["round"], resp["kind"], resp["text"]))
+    for v in f["verdicts"][-1:]:
+        lines.append("  - your last verdict (round %d): %s — %s" % (v["round"], v["verdict"], v["text"]))
+    return "\n".join(lines)
+
+
+def title_of(text):
+    """The finding's title: the text before the first ' — Where/Why/Fix' part."""
+    return re.split(r"\s+—\s+(?:Where|Why|Fix|Unblocks|Proof):", text, maxsplit=1)[0].strip()
+
+
+def compact_block(fid, f, inline=False):
+    if inline:   # the reviewer cannot open the earlier round's file: give it the finding itself
+        lines = ["- [%s] [%s] %s%s" % (fid, f["severity"], "" if f.get("proof") is None
+                                       else "(now L%d) " % f["proof"], f["text"][:600])]
+    else:
+        lines = ["- [%s] [%s] %s%s  (full text: round-%02d/review_%s.md)"
+                 % (fid, f["severity"], "" if f.get("proof") is None else "(now L%d) " % f["proof"],
+                    title_of(f["text"]), f["opened"], f["reviewer"].lower())]
+    if f["responses"]:
+        r = f["responses"][-1]
+        lines.append("  - author (round %d): %s — %s" % (r["round"], r["kind"], r["text"][:160]))
+    else:
+        lines.append("  - author: no answer yet")
+    return "\n".join(lines)
+
+
+def packet(L, who, inline=False):
+    F = L["findings"]
+    out = []
+    if who == "author":
+        out.append("# Open findings for the author (round %d)" % L["round"])
+        out.append("")
+        out.append("Answer EVERY item below in changes.md, one line each: "
+                   "`- [ID] FIXED|DISPUTED|NEEDS-USER — <where / evidence>`.")
+        items = [(fid, f) for fid, f in sorted(F.items(), key=lambda kv: id_key(kv[0]))
+                 if f["status"] == "open" and f["severity"] in TRACKED]
+        if not items:
+            out.append("")
+            out.append("none")
+        for fid, f in items:
+            out.append(finding_block(fid, f))
+        sugg = [fid for fid, f in sorted(F.items(), key=lambda kv: id_key(kv[0]))
+                if f["status"] == "open" and f["severity"] in ("suggestion", "P2", "P3")]
+        if sugg:
+            out.append("")
+            out.append("Non-gating (no answer required): " + ", ".join(sugg) + ". Apply one only when it does "
+                       "not change the contract, an AC or the scope of the step; otherwise leave it for the "
+                       "follow-ups — a suggestion never outranks the step file.")
+        return "\n".join(out) + "\n"
+    out.append("# Your open findings (reviewer %s, as of round %d)" % (who, L["round"]))
+    out.append("")
+    out.append("Verdict EVERY item under `### Prior findings`: "
+               "`- [ID] RESOLVED|UNRESOLVED-EVIDENCE|UNRESOLVED-CONCERN|WITHDRAWN — <evidence>`.")
+    out.append("An UNRESOLVED item keeps its ORIGINAL severity. WITHDRAWN and UNRESOLVED-EVIDENCE must cite "
+               "a file:line, an id or a test result.")
+    out.append("A blocker or P1 at L1-L2 does not gate. To make it gate, write `Proof: L3` or higher in its "
+               "UNRESOLVED verdict line (or re-list it with the same id), with the evidence: the path you "
+               "walked, or the command and its output.")
+    out.append("")
+    items = [(fid, f) for fid, f in sorted(F.items(), key=lambda kv: id_key(kv[0]))
+             if f["reviewer"] == who and f["status"] == "open"]
+    if not items:
+        out.append("none")
+    for fid, f in items:
+        out.append(compact_block(fid, f, inline))
+    out.append("")
+    out.append("Next new id: %s" % next_id(F, who))
+    return "\n".join(out) + "\n"
+
+
+def latest_round(stage_dir):
+    ns = []
+    for d in os.listdir(stage_dir):
+        m = re.match(r"^round-(\d+)$", d)
+        if m and os.path.isdir(os.path.join(stage_dir, d)):
+            ns.append(int(m.group(1)))
+    return max(ns) if ns else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Round-over-round finding ledger.")
+    ap.add_argument("--stage-dir", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pi = sub.add_parser("ingest")
+    pi.add_argument("--round", type=int, required=True)
+    pi.add_argument("--json", action="store_true")
+    pi.add_argument("--window", type=int, default=2)
+    pi.add_argument("--metric", choices=["count", "score"], default="count")
+    pp = sub.add_parser("packet")
+    pp.add_argument("--for", dest="who", required=True, choices=["A", "B", "C", "D", "author"])
+    pp.add_argument("--inline", action="store_true",
+                    help="reviewer packet: the whole finding text instead of a pointer to the round file")
+    ps = sub.add_parser("status")
+    ps.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    sd = os.path.abspath(a.stage_dir)
+    if not os.path.isdir(sd):
+        sys.stderr.write("ledger: no such stage dir: %s\n" % sd)
+        return 2
+
+    if a.cmd == "ingest":
+        try:
+            L = replay(sd, a.round, a.window, a.metric)
+        except FileNotFoundError as exc:
+            sys.stderr.write("ledger: missing round folder %s\n" % exc)
+            return 2
+        tmp = os.path.join(sd, "ledger.json.tmp")
+        with open(tmp, "w") as fh:
+            json.dump(L, fh, indent=2, sort_keys=True)
+        os.replace(tmp, os.path.join(sd, "ledger.json"))
+        if a.json:
+            print(json.dumps(L, indent=2, sort_keys=True))
+        else:
+            print_summary(sd, L)
+        r = L["rounds"][str(a.round)]
+        if L["stagnation"] or r["notes"]["escalate"]:
+            return 4
+        return 5 if r["notes"]["malformed"] else 0
+
+    # packet / status always REPLAY up to the newest round folder: the packet for round N is built
+    # after the author wrote round-N/changes.md but before round N's reviews exist, and it must
+    # carry those answers (reading ledger.json from the last ingest would show "no answer yet").
+    n = latest_round(sd)
+    if not n:
+        sys.stderr.write("ledger: no round folders in %s\n" % sd)
+        return 2
+    try:
+        L = replay(sd, n, 2, "count")
+    except FileNotFoundError as exc:
+        sys.stderr.write("ledger: missing round folder %s\n" % exc)
+        return 2
+
+    if a.cmd == "packet":
+        sys.stdout.write(packet(L, a.who, a.inline))
+        return 0
+    if a.json:
+        print(json.dumps({k: {kk: vv for kk, vv in v.items() if kk != "notes"}
+                          for k, v in L["rounds"].items()}, indent=2, sort_keys=True))
+    else:
+        print("round  open-gating  score  reviewers")
+        for k in sorted(L["rounds"], key=int):
+            r = L["rounds"][k]
+            revs = ", ".join("%s=%s" % (w, i["verdict"]) for w, i in sorted(r["reviews"].items()))
+            print("%5s  %11d  %5d  %s" % (k, r["gating_open_total"], r["score"], revs))
+        print("GATE: %s" % L["rounds"][str(n)]["gate"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

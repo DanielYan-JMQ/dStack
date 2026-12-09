@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""req-tool — deterministic scaffolding and mechanical checks for /eureka:req-run.
+
+Subcommands:
+  prep   Scaffold docs/agora/<feature>/{inputs,outputs}, copy raw source verbatim if
+         provided, and print repo/branch/existing-artifact summary.
+  check  Mechanically validate outputs/requirement.md (and outputs/questions.md if
+         present) at 0 token cost:
+           1. Required sections in outputs/requirement.md (no Kind/Smallest-change theater)
+           2. Every cited `path:line` / `path:a-b` exists in repo and stays within line bounds
+           3. Zero unfilled placeholders (<repo>, <slug>, TBD, TODO, Not set yet)
+           4. Stable REQ-N IDs present in `## Done when` (for design-tool handoff)
+           5. Decision hygiene in outputs/questions.md (plain options, Recommended, If wrong,
+              zero internal CF-N/L2/surface:/Origin:/Group: jargon)
+           6. Every `assumes Q-N` reference resolves to a real Q-N in outputs/questions.md
+           7. Zero unintended edits to production files outside docs/agora/
+
+Exit: 0 pass · 1 check failures · 2 usage or missing target.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Optional
+
+REQUIRED_SECTIONS = (
+    "Goal",
+    "Current behavior",
+    "Risks and edge cases",
+    "Scope",
+    "Done when",
+    "Constraints",
+    "Open decisions",
+)
+
+FILE_CITE_RE = re.compile(
+    r"`((?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_.-]*)):(\d+)(?:-(\d+))?`"
+)
+REQ_ID_RE = re.compile(r"\b(REQ-\d+)\b")
+Q_HEADING_RE = re.compile(r"^###?\s+(Q-\d+)\b", re.M)
+ASSUMES_CLAUSE_RE = re.compile(r"\bassumes\s+([^)\n.;*]+)", re.I)
+ASSUMES_PAIR_RE = re.compile(r"\b(Q-\d+)(?:\s*=\s*\(?([a-zA-Z])\)?)?\b")
+OPTION_LINE_RE = re.compile(r"^\s*[-*]\s*(?:\*\*)?\(?([a-zA-Z])\)?(?:\*\*)?(?:\s|\)|:)")
+PLACEHOLDER_RE = re.compile(
+    r"(?:<repo>|<slug>|<feature>|<file:line>|\bTBD\b|\bTODO\b|Not set yet\.?)",
+    re.I,
+)
+INTERNAL_JARGON_RE = re.compile(
+    r"(?:\bCF-\d+\b|\bsurface:\s*\w+|\bOrigin:\s*\S+|\bGroup:\s*user\b|\bProof:\s*L[1-5]\b)"
+)
+FENCE_RE = re.compile(r"```[^\n]*\n.*?```", re.S)
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"req-tool: {msg}\n")
+    sys.exit(code)
+
+
+def run_cmd(cmd: list[str], cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def resolve_repo(feature_dir: str, repo_arg: Optional[str]) -> str:
+    if repo_arg:
+        r = os.path.realpath(repo_arg)
+        if not os.path.isdir(r):
+            die(f"repo does not exist: {repo_arg}")
+        return r
+    p = run_cmd(["git", "-C", feature_dir, "rev-parse", "--show-toplevel"])
+    if p.returncode == 0 and p.stdout.strip():
+        return os.path.realpath(p.stdout.strip())
+    return os.path.realpath(os.getcwd())
+
+
+def strip_fences(text: str) -> str:
+    return FENCE_RE.sub("", text)
+
+
+def parse_h2_sections(text: str) -> dict[str, str]:
+    clean = strip_fences(text)
+    sections: dict[str, str] = {}
+    cur: Optional[str] = None
+    buf: list[str] = []
+    for line in clean.splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            if cur is not None:
+                sections[cur] = "\n".join(buf).strip()
+            cur = m.group(1)
+            buf = []
+        elif cur is not None:
+            buf.append(line)
+    if cur is not None:
+        sections[cur] = "\n".join(buf).strip()
+    return sections
+
+
+def check_file_citations(text: str, repo: str, label: str) -> tuple[int, list[str]]:
+    errors: list[str] = []
+    count = 0
+    real_repo = os.path.realpath(repo)
+    line_cache: dict[str, int] = {}
+    for m in FILE_CITE_RE.finditer(strip_fences(text)):
+        rel, s1, s2 = m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else None
+        if rel.startswith(("http://", "https://")):
+            continue
+        count += 1
+        full = os.path.realpath(os.path.join(real_repo, rel))
+        try:
+            common = os.path.commonpath([real_repo, full])
+        except ValueError:
+            common = ""
+        if common != real_repo:
+            errors.append(f"{label}: citation escapes repo: `{rel}:{s1}`")
+            continue
+        if not os.path.isfile(full):
+            errors.append(f"{label}: cited file does not exist: `{rel}`")
+            continue
+        if full not in line_cache:
+            try:
+                line_cache[full] = len(open(full, encoding="utf-8", errors="replace").read().splitlines())
+            except OSError:
+                line_cache[full] = 0
+        max_l = line_cache[full]
+        end_l = s2 if s2 is not None else s1
+        if s1 < 1 or end_l < s1 or end_l > max_l:
+            cite = f"{rel}:{s1}-{s2}" if s2 else f"{rel}:{s1}"
+            errors.append(f"{label}: line citation `{cite}` out of bounds (file has {max_l} lines)")
+    return count, errors
+
+
+def parse_questions(text: str) -> dict[str, str]:
+    clean = strip_fences(text)
+    blocks: dict[str, str] = {}
+    matches = list(Q_HEADING_RE.finditer(clean))
+    for i, m in enumerate(matches):
+        qid = m.group(1)
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(clean)
+        blocks[qid] = clean[start:end].strip()
+    return blocks
+
+
+def parse_question_options(body: str) -> tuple[set[str], set[str]]:
+    opts: set[str] = set()
+    recs: set[str] = set()
+    for line in body.splitlines():
+        m = OPTION_LINE_RE.match(line)
+        if not m:
+            continue
+        opt = m.group(1).lower()
+        opts.add(opt)
+        if re.search(r"\bRecommended\b", line, re.I):
+            recs.add(opt)
+    return opts, recs
+
+
+def cmd_prep(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    os.makedirs(os.path.join(fdir, "inputs"), exist_ok=True)
+    os.makedirs(os.path.join(fdir, "outputs"), exist_ok=True)
+    repo = resolve_repo(fdir, args.repo)
+
+    copied_source = None
+    if args.source:
+        src = os.path.realpath(args.source)
+        if not os.path.isfile(src):
+            die(f"source file does not exist: {args.source}")
+        dst = os.path.join(fdir, "inputs", "source-1.md")
+        if not os.path.isfile(dst):
+            shutil.copy2(src, dst)
+        copied_source = dst
+
+    branch = run_cmd(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip() or "?"
+    head = run_cmd(["git", "-C", repo, "rev-parse", "--short", "HEAD"]).stdout.strip() or "?"
+
+    inputs = sorted(
+        os.path.relpath(os.path.join(fdir, "inputs", fn), fdir)
+        for fn in os.listdir(os.path.join(fdir, "inputs"))
+        if os.path.isfile(os.path.join(fdir, "inputs", fn))
+    )
+    outputs = sorted(
+        os.path.relpath(os.path.join(fdir, "outputs", fn), fdir)
+        for fn in os.listdir(os.path.join(fdir, "outputs"))
+        if os.path.isfile(os.path.join(fdir, "outputs", fn))
+    )
+
+    info = {
+        "feature_dir": fdir,
+        "repo": repo,
+        "branch": branch,
+        "head": head,
+        "copied_source": copied_source,
+        "inputs": inputs,
+        "outputs": outputs,
+        "prepared_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+
+    print(f"REQ-PREP: {fdir}")
+    print(f"  repo:    {repo} ({branch} @ {head})")
+    print(f"  inputs:  {', '.join(inputs) or 'none'}")
+    print(f"  outputs: {', '.join(outputs) or 'none'}")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    fdir = os.path.realpath(args.feature_dir)
+    if not os.path.isdir(fdir):
+        die(f"feature directory does not exist: {args.feature_dir}")
+    repo = resolve_repo(fdir, args.repo)
+
+    req_path = os.path.join(fdir, "outputs", "requirement.md")
+    q_path = os.path.join(fdir, "outputs", "questions.md")
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not os.path.isfile(req_path):
+        errors.append("missing outputs/requirement.md")
+        return emit_check(args, fdir, errors, warnings, [], 0, [])
+
+    req_text = open(req_path, encoding="utf-8").read()
+    sections = parse_h2_sections(req_text)
+
+    # 1. Required sections
+    for sec in REQUIRED_SECTIONS:
+        if sec not in sections or not sections[sec].strip():
+            errors.append(f"outputs/requirement.md missing or empty `## {sec}` section")
+
+    # 2. Placeholders & internal pipeline jargon
+    for m in PLACEHOLDER_RE.finditer(strip_fences(req_text)):
+        errors.append(f"outputs/requirement.md contains unfilled placeholder: `{m.group(0)}`")
+    for m in INTERNAL_JARGON_RE.finditer(strip_fences(req_text)):
+        warnings.append(f"outputs/requirement.md contains internal bookkeeping token: `{m.group(0)}`")
+
+    # 3. File:line citations grounded in repo
+    cite_count, cite_errs = check_file_citations(req_text, repo, "outputs/requirement.md")
+    errors.extend(cite_errs)
+    if cite_count == 0:
+        errors.append("outputs/requirement.md has zero `path:line` citations grounded in repo code")
+
+    # 4. REQ-N IDs in Done when (for clean handoff to design-tool)
+    done_sec = sections.get("Done when", "")
+    req_ids = sorted(set(REQ_ID_RE.findall(done_sec)), key=lambda s: int(s.split("-")[1]))
+    if not req_ids:
+        errors.append("outputs/requirement.md `## Done when` must define at least one `REQ-N` item")
+
+    # 5. Questions file hygiene & cross-references
+    q_ids: list[str] = []
+    q_options: dict[str, set[str]] = {}
+    q_recommended: dict[str, set[str]] = {}
+    if os.path.isfile(q_path):
+        q_text = open(q_path, encoding="utf-8").read()
+        for m in PLACEHOLDER_RE.finditer(strip_fences(q_text)):
+            errors.append(f"outputs/questions.md contains unfilled placeholder: `{m.group(0)}`")
+        for m in INTERNAL_JARGON_RE.finditer(strip_fences(q_text)):
+            errors.append(f"outputs/questions.md leaks internal jargon `{m.group(0)}` to human reader")
+        _, q_cite_errs = check_file_citations(q_text, repo, "outputs/questions.md")
+        errors.extend(q_cite_errs)
+        q_blocks = parse_questions(q_text)
+        q_ids = sorted(q_blocks.keys(), key=lambda s: int(s.split("-")[1]))
+        for qid, body in q_blocks.items():
+            opts, recs = parse_question_options(body)
+            q_options[qid] = opts
+            q_recommended[qid] = recs
+            if not re.search(r"\bRecommended\b", body, re.I):
+                errors.append(f"outputs/questions.md {qid} missing a `Recommended` choice")
+            if not re.search(r"\bIf wrong\b", body, re.I):
+                warnings.append(f"outputs/questions.md {qid} missing an `If wrong` stake")
+            # Reject single-line pipe-crammed options like `Options: a | b | c`
+            if re.search(r"^Options:\s*.+\|.+\|", body, re.M):
+                errors.append(f"outputs/questions.md {qid} crams options on one pipe line; use bullets")
+
+    # Check every `assumes Q-N [= opt]` resolves to a real question and matches its recommended option
+    seen_assumes: set[tuple[str, str]] = set()
+    for cm in ASSUMES_CLAUSE_RE.finditer(strip_fences(req_text)):
+        for pm in ASSUMES_PAIR_RE.finditer(cm.group(1)):
+            aq = pm.group(1)
+            aopt = pm.group(2).lower() if pm.group(2) else ""
+            if (aq, aopt) in seen_assumes:
+                continue
+            seen_assumes.add((aq, aopt))
+            if aq not in q_ids:
+                errors.append(f"outputs/requirement.md references `assumes {aq}`, which is not defined in outputs/questions.md")
+                continue
+            if aopt:
+                if q_options.get(aq) and aopt not in q_options[aq]:
+                    errors.append(f"outputs/requirement.md assumes `{aq} = {aopt}`, which is not an option under {aq}")
+                elif q_recommended.get(aq) and aopt not in q_recommended[aq]:
+                    rec_str = ", ".join(sorted(q_recommended[aq]))
+                    errors.append(f"outputs/requirement.md assumes `{aq} = {aopt}`, which contradicts {aq}'s recommended option ({rec_str})")
+
+    # 6. Check no production files were edited
+    p = run_cmd(["git", "-C", repo, "status", "--porcelain", "-uall"])
+    if p.returncode == 0:
+        real_repo = os.path.realpath(repo)
+        frel = ""
+        try:
+            if os.path.commonpath([real_repo, fdir]) == real_repo:
+                frel = os.path.relpath(fdir, real_repo).replace("\\", "/").rstrip("/") + "/"
+        except ValueError:
+            pass
+        dirty = []
+        for ln in p.stdout.splitlines():
+            if len(ln) >= 4:
+                fp = ln[3:].strip().split(" -> ")[-1]
+                if frel and (fp.startswith(frel) or fp == frel.rstrip("/")):
+                    continue
+                if fp.startswith("docs/agora/"):
+                    continue
+                dirty.append(fp)
+        if dirty and not args.allow_dirty:
+            warnings.append(f"repo has modified files outside docs/agora/: {', '.join(dirty[:5])}")
+
+    return emit_check(args, fdir, errors, warnings, req_ids, cite_count, q_ids)
+
+
+def emit_check(
+    args: argparse.Namespace,
+    fdir: str,
+    errors: list[str],
+    warnings: list[str],
+    req_ids: list[str],
+    cite_count: int,
+    q_ids: list[str],
+) -> int:
+    passed = len(errors) == 0
+    res = {
+        "feature_dir": fdir,
+        "status": "PASS" if passed else "FAIL",
+        "req_ids": req_ids,
+        "question_ids": q_ids,
+        "citations": cite_count,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if passed else 1
+    print(
+        f"REQ-CHECK: {'PASS' if passed else 'FAIL'} "
+        f"({len(req_ids)} REQs, {len(q_ids)} Qs, {cite_count} citations, "
+        f"{len(errors)} errors, {len(warnings)} warnings)"
+    )
+    for e in errors:
+        print(f"  ERROR: {e}")
+    for w in warnings:
+        print(f"  WARN:  {w}")
+    return 0 if passed else 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="req-tool", description="Deterministic prep and check for req-run")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp = sub.add_parser("prep", help="Scaffold feature folder and copy source verbatim")
+    sp.add_argument("--feature-dir", required=True)
+    sp.add_argument("--repo", default=None)
+    sp.add_argument("--source", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_prep)
+
+    sc = sub.add_parser("check", help="Validate outputs/requirement.md and outputs/questions.md")
+    sc.add_argument("--feature-dir", required=True)
+    sc.add_argument("--repo", default=None)
+    sc.add_argument("--allow-dirty", action="store_true")
+    sc.add_argument("--json", action="store_true")
+    sc.set_defaults(func=cmd_check)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

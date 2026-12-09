@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""
+route-set — write the confirmed route of a feature into agora.json.
+
+route-set is the only script that writes `suite`, `route` and `stage` for a route. A route is one
+row of the tier table (docs/requirement-module-design.md section 8.3); any other route is refused,
+so every route maps to a known set of documents. route-set runs only after the route was shown to
+the person and, when the proposal says `needs_yes`, after the person said yes.
+
+It writes: `suite`; `route` {tier, what_doc, how_doc, confirmed_by, confirmed_at, proposed_tier,
+reason, previous_tier}; and `stage`. On the first route, `stage` is the first stage of the tier's
+suite. When a route already exists (a mid-run change), --stage is required: the stage of the first
+document that must be signed again. The intake marker (`intake_step`) is not touched.
+
+When the `record` tool is on PATH it also adds a `decision` record. A failed record never fails
+route-set; it prints one line on stderr.
+
+Who may confirm: `--by` must start with the word "you", "user" or "PM" (a person) when the proposal
+needs a yes, when the tier differs from the proposal, or when there is no proposal. Otherwise an
+agent may confirm (for example --by "agent (no yes needed)").
+
+Usage:
+  route-set --feature-dir D --tier Standard --by "you" [--reason TEXT] [--stage STAGE]
+  route-set --feature-dir D --from-proposal --by "agent (no yes needed)"
+  route-set --tiers                                   prints the table
+
+Exit: 0 written · 2 usage, unknown tier or stage, agora.json missing or not readable · 3 refused
+(a person must confirm).
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+TIERS = {
+    "Quick":          {"what_doc": "spec", "how_doc": "design short", "suite": "sdd", "stage": "requirements"},
+    "Small":          {"what_doc": "spec", "how_doc": "design short", "suite": "sdd", "stage": "requirements"},
+    "Standard":       {"what_doc": "spec", "how_doc": "design full",  "suite": "sdd", "stage": "requirements"},
+    "Standard + EDD": {"what_doc": "spec", "how_doc": "edd",          "suite": "sdd", "stage": "requirements"},
+    "Large":          {"what_doc": "prd",  "how_doc": "edd",          "suite": "prd", "stage": "refine"},
+    "Bug":            {"what_doc": "none", "how_doc": "fix plan",     "suite": "fix", "stage": "understand"},
+}
+# The stages of each suite, as in the agora.json templates and the suite skills.
+STAGES = {
+    "sdd": ["requirements", "design", "tasks", "implement", "verify", "done"],
+    "prd": ["refine", "stories", "edd", "plan", "implement", "verify", "publish", "done"],
+    "fix": ["understand", "reproduce", "plan", "fix", "verify", "done"],
+}
+PERSON = re.compile(r"^(you|user|pm)(\s|\(|$)", re.I)
+
+
+def die(msg, code=2):
+    sys.stderr.write("route-set: %s\n" % msg)
+    sys.exit(code)
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", re.sub(r"\s*\+\s*", " + ", t.strip())).lower()
+
+
+def read_json(p):
+    try:
+        with open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        die("cannot read %s: %s" % (p, e))
+    if not isinstance(data, dict):
+        die("%s does not hold a JSON object" % p)
+    return data
+
+
+def write_json(p, data):
+    fd, tmp = tempfile.mkstemp(prefix=".agora.", suffix=".tmp", dir=os.path.dirname(p) or ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, p)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Write the confirmed route into agora.json.")
+    ap.add_argument("--feature-dir")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--tier")
+    g.add_argument("--from-proposal", action="store_true")
+    g.add_argument("--tiers", action="store_true")
+    ap.add_argument("--by")
+    ap.add_argument("--reason", default="")
+    ap.add_argument("--stage")
+    a = ap.parse_args()
+    if a.tiers:
+        for name, t in TIERS.items():
+            print("%-15s what doc %-5s how doc %-13s suite %s · first stage %s"
+                  % (name, t["what_doc"], t["how_doc"], t["suite"], t["stage"]))
+        return 0
+    if not a.feature_dir or not (a.by or "").strip():
+        die("--feature-dir and --by are required")
+    if not a.tier and not a.from_proposal:
+        die("give --tier <tier> or --from-proposal")
+    p = os.path.join(a.feature_dir, "agora.json")
+    if not os.path.isfile(p):
+        die("no agora.json in %s" % a.feature_dir)
+    prop_path = os.path.join(a.feature_dir, "outputs", "route-proposal.json")
+    prop = read_json(prop_path) if os.path.isfile(prop_path) else None
+    if a.from_proposal:
+        if not prop:
+            die("no outputs/route-proposal.json to take the tier from")
+        wanted = str(prop.get("tier", ""))
+    else:
+        wanted = a.tier
+    tier = {norm(k): k for k in TIERS}.get(norm(wanted))
+    if not tier:
+        die("unknown tier %r; the tiers are: %s" % (wanted, ", ".join(TIERS)))
+    by = a.by.strip()
+    person = bool(PERSON.match(by))
+    if not person:
+        why = None
+        if not prop:
+            why = "there is no route proposal"
+        elif prop.get("needs_yes") is not False:
+            why = "the proposal needs a yes" if prop.get("needs_yes") else "the proposal does not say needs_yes: false"
+        elif norm(str(prop.get("tier", ""))) != norm(tier):
+            why = "tier %s differs from the proposal (%s)" % (tier, prop.get("tier"))
+        if why:
+            die("%s, so a person must confirm. Ask the person first. Run again with --by \"you\" only "
+                "after they said yes." % why, 3)
+    t = TIERS[tier]
+    lock = open(p + ".lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    data = read_json(p)
+    previous = data.get("route") if isinstance(data.get("route"), dict) else None
+    if a.stage is not None:
+        stage = a.stage.strip()
+        if stage not in STAGES[t["suite"]]:
+            die("stage %r is not a stage of suite %s (%s)" % (stage, t["suite"], ", ".join(STAGES[t["suite"]])))
+    elif previous:
+        die("a route already exists (tier %s, stage %s); pass --stage with the stage of the first "
+            "document that must be signed again" % (previous.get("tier"), data.get("stage")))
+    else:
+        stage = t["stage"]
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    old_stage = data.get("stage")
+    data["suite"] = t["suite"]
+    data["route"] = {
+        "tier": tier, "what_doc": t["what_doc"], "how_doc": t["how_doc"],
+        "confirmed_by": by, "confirmed_at": now,
+        "proposed_tier": prop.get("tier") if prop else None,
+        "reason": a.reason.strip(),
+    }
+    if previous:
+        data["route"]["previous_tier"] = previous.get("tier")
+    data["stage"] = stage
+    write_json(p, data)
+    if shutil.which("record"):
+        try:
+            r = subprocess.run(["record", "add", "decision",
+                                "--what", "route of %s: %s" % (os.path.basename(os.path.normpath(a.feature_dir)), tier),
+                                "--why", a.reason.strip() or ("proposal %s" % (prop.get("tier") if prop else "none")),
+                                "--options", ", ".join(TIERS),
+                                "--decided_by", by],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode != 0:
+                sys.stderr.write("route-set: decision not recorded (%s)\n"
+                                 % ((r.stderr or r.stdout).strip().splitlines() or ["exit %d" % r.returncode])[0])
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write("route-set: decision not recorded (%s)\n" % e)
+    print("ROUTE SET: %s · suite %s · stage %s%s · by %s"
+          % (tier, t["suite"], stage, (" (was %s)" % old_stage) if previous else "", by))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

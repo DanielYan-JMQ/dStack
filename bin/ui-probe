@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""ui-probe — zero-dependency headless Chrome CDP probe for React, Vue, and web UI verification.
+
+Opens a local URL (optionally launching and tearing down a dev/preview server), executes
+optional user-path steps (click, fill, select, wait, assert-text, assert-selector, reload,
+screenshot), and reports console errors, uncaught page errors, React/Vue warnings, and failed
+HTTP/network requests.
+
+Usage:
+  ui-probe --url http://127.0.0.1:4173 [--serve "npm run preview -- --port 4173" --cwd <dir>]
+           [--steps '[{"action":"fill","selector":"#name","value":"Ada"},{"action":"click","selector":"button[type=submit]"},{"action":"reload"},{"action":"assert-text","contains":"Ada"}]']
+           [--screenshot /tmp/out.png] [--timeout 15] [--json]
+
+Exit: 0 clean pass · 1 runtime/network/assertion error · 2 usage or browser unavailable.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import glob
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Optional
+
+
+def find_chrome() -> Optional[str]:
+    cands: list[Optional[str]] = [
+        os.environ.get("CHROME"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+    cands += sorted(
+        glob.glob(
+            os.path.expanduser(
+                "~/Library/Caches/ms-playwright/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium"
+            )
+        ),
+        reverse=True,
+    )
+    cands += sorted(
+        glob.glob(
+            os.path.expanduser(
+                "~/Library/Caches/ms-playwright/chromium-*/chrome-linux/chrome"
+            )
+        ),
+        reverse=True,
+    )
+    cands += [
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ]
+    for path in cands:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+class ProbeError(RuntimeError):
+    pass
+
+
+class CDPBrowser:
+    """Minimal headless Chrome DevTools Protocol client over --remote-debugging-pipe."""
+
+    def __init__(self, width: int = 1280, height: int = 800, chrome: Optional[str] = None):
+        self.chrome = chrome or find_chrome()
+        if not self.chrome:
+            raise ProbeError("no Chrome or Playwright Chromium binary found (set CHROME=/path/to/chrome)")
+        self.width = width
+        self.height = height
+        self.proc: Optional[subprocess.Popen] = None
+        self.profile: Optional[str] = None
+        self.to_chrome: Optional[int] = None
+        self.from_chrome: Optional[int] = None
+        self.buf = b""
+        self.seq = 0
+        self.session: Optional[str] = None
+        self.console_errors: list[str] = []
+        self.console_warnings: list[str] = []
+        self.page_errors: list[str] = []
+        self.failed_requests: list[dict[str, Any]] = []
+        self._req_urls: dict[str, str] = {}
+
+    def __enter__(self) -> "CDPBrowser":
+        self.profile = tempfile.mkdtemp(prefix="eureka-ui-probe-")
+        to_r, self.to_chrome = os.pipe()
+        self.from_chrome, from_w = os.pipe()
+        args = [
+            self.chrome,
+            "--headless=new",
+            "--remote-debugging-pipe",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--hide-scrollbars",
+            f"--window-size={self.width},{self.height}",
+            f"--user-data-dir={self.profile}",
+            "about:blank",
+        ]
+        self.proc = subprocess.Popen(
+            ["sh", "-c", f'exec "$@" 3<&{to_r} 4>&{from_w}', "sh"] + args,
+            pass_fds=(to_r, from_w),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        os.close(to_r)
+        os.close(from_w)
+        try:
+            target = self.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+            self.session = self.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+            self.send("Page.enable")
+            self.send("Runtime.enable")
+            self.send("Network.enable")
+            self.send(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": self.width, "height": self.height, "deviceScaleFactor": 1, "mobile": False},
+            )
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.send("Browser.close", timeout=2)
+        except Exception:
+            pass
+        if self.proc:
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    self.proc.kill()
+                self.proc.wait()
+        for fd in (self.to_chrome, self.from_chrome):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if self.profile:
+            shutil.rmtree(self.profile, ignore_errors=True)
+
+    def _handle_event(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        if method == "Runtime.consoleAPICalled":
+            ctype = params.get("type", "")
+            parts = []
+            for arg in params.get("args") or []:
+                if "value" in arg and arg["value"] is not None:
+                    parts.append(str(arg["value"]))
+                elif arg.get("description"):
+                    parts.append(str(arg["description"]))
+            text = " ".join(parts).strip()
+            if not text:
+                return
+            if ctype == "error":
+                self.console_errors.append(text)
+            elif ctype == "warning":
+                self.console_warnings.append(text)
+        elif method == "Runtime.exceptionThrown":
+            det = params.get("exceptionDetails") or {}
+            exc = det.get("exception") or {}
+            text = exc.get("description") or det.get("text") or "uncaught exception"
+            self.page_errors.append(str(text).splitlines()[0])
+        elif method == "Network.requestWillBeSent":
+            req_id = params.get("requestId")
+            url = (params.get("request") or {}).get("url", "")
+            if req_id:
+                self._req_urls[req_id] = url
+        elif method == "Network.responseReceived":
+            resp = params.get("response") or {}
+            status = int(resp.get("status", 0))
+            url = resp.get("url", "")
+            if status >= 400 and not url.endswith("/favicon.ico"):
+                self.failed_requests.append({"url": url, "status": status, "reason": resp.get("statusText", "")})
+        elif method == "Network.loadingFailed":
+            err_text = params.get("errorText", "")
+            if err_text == "net::ERR_ABORTED" or params.get("canceled"):
+                return
+            req_id = params.get("requestId", "")
+            url = self._req_urls.get(req_id, "")
+            if url and not url.endswith("/favicon.ico"):
+                self.failed_requests.append({"url": url, "status": 0, "reason": err_text or "loading failed"})
+
+    def _read_msg(self, deadline: float) -> dict[str, Any]:
+        assert self.from_chrome is not None
+        while b"\0" not in self.buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ProbeError("timeout waiting for Chrome")
+            ready, _, _ = select.select([self.from_chrome], [], [], left)
+            if ready:
+                chunk = os.read(self.from_chrome, 1 << 20)
+                if not chunk:
+                    raise ProbeError("Chrome closed the pipe")
+                self.buf += chunk
+        raw, self.buf = self.buf.split(b"\0", 1)
+        return json.loads(raw)
+
+    def drain_events(self, duration: float = 0.2) -> None:
+        assert self.from_chrome is not None
+        end = time.monotonic() + duration
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([self.from_chrome], [], [], min(left, 0.05))
+            if ready:
+                chunk = os.read(self.from_chrome, 1 << 20)
+                if not chunk:
+                    break
+                self.buf += chunk
+                while b"\0" in self.buf:
+                    raw, self.buf = self.buf.split(b"\0", 1)
+                    msg = json.loads(raw)
+                    if "method" in msg:
+                        self._handle_event(msg)
+
+    def send(self, method: str, params: Optional[dict[str, Any]] = None, timeout: float = 15.0) -> dict[str, Any]:
+        assert self.to_chrome is not None
+        self.seq += 1
+        req_id = self.seq
+        msg: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+        if self.session and not method.startswith(("Target.", "Browser.")):
+            msg["sessionId"] = self.session
+        os.write(self.to_chrome, json.dumps(msg).encode() + b"\0")
+        deadline = time.monotonic() + timeout
+        while True:
+            reply = self._read_msg(deadline)
+            if "method" in reply:
+                self._handle_event(reply)
+                continue
+            if reply.get("id") == req_id:
+                if "error" in reply:
+                    raise ProbeError(f"{method}: {reply['error'].get('message')}")
+                return reply.get("result") or {}
+
+    def eval(self, expr: str, await_promise: bool = True, timeout: float = 15.0) -> Any:
+        r = self.send(
+            "Runtime.evaluate",
+            {
+                "expression": f"(async () => {{ return ({expr}); }})()",
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+            },
+            timeout=timeout,
+        )
+        if "exceptionDetails" in r:
+            det = r["exceptionDetails"]
+            exc = det.get("exception") or {}
+            raise ProbeError(f"JS error: {exc.get('description') or det.get('text')}")
+        return (r.get("result") or {}).get("value")
+
+    def wait_for(self, expr: str, timeout: float = 10.0) -> Any:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.drain_events(0.05)
+            try:
+                val = self.eval(expr, timeout=max(2.0, deadline - time.monotonic()))
+                if val:
+                    return val
+            except ProbeError:
+                pass
+            time.sleep(0.05)
+        raise ProbeError(f"timed out after {timeout:.1f}s waiting for: {expr}")
+
+    def goto(self, url: str, timeout: float = 15.0) -> None:
+        self.send("Page.navigate", {"url": url}, timeout=timeout)
+        self.wait_for("document.readyState === 'complete'", timeout=timeout)
+        self.drain_events(0.2)
+
+    def reload(self, timeout: float = 15.0) -> None:
+        self.send("Page.reload", {"ignoreCache": True}, timeout=timeout)
+        self.wait_for("document.readyState === 'complete'", timeout=timeout)
+        self.drain_events(0.2)
+
+    def click(self, selector: str, timeout: float = 10.0) -> None:
+        sel = json.dumps(selector)
+        self.wait_for(f"Boolean(document.querySelector({sel}))", timeout=timeout)
+        self.eval(
+            f"""(() => {{
+                const el = document.querySelector({sel});
+                if (!el) throw new Error('missing ' + {sel});
+                el.scrollIntoView({{block: 'center'}});
+                el.click();
+                return true;
+            }})()"""
+        )
+        self.drain_events(0.25)
+
+    def fill(self, selector: str, value: str, timeout: float = 10.0) -> None:
+        """Set input/textarea/select value via native setter so React & Vue v-model receive events."""
+        sel = json.dumps(selector)
+        val = json.dumps(value)
+        self.wait_for(f"Boolean(document.querySelector({sel}))", timeout=timeout)
+        self.eval(
+            f"""(() => {{
+                const el = document.querySelector({sel});
+                if (!el) throw new Error('missing ' + {sel});
+                el.focus();
+                const proto = el.tagName === 'TEXTAREA'
+                    ? HTMLTextAreaElement.prototype
+                    : el.tagName === 'SELECT'
+                        ? HTMLSelectElement.prototype
+                        : HTMLInputElement.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(el, {val});
+                else el.value = {val};
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return el.value;
+            }})()"""
+        )
+        self.drain_events(0.2)
+
+    def screenshot(self, path: str) -> str:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        res = self.send("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+        with open(path, "wb") as fh:
+            fh.write(base64.b64decode(res["data"]))
+        return os.path.abspath(path)
+
+
+def wait_http_ready(url: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    last_err = "no response"
+    while time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                if resp.status < 500:
+                    return
+                last_err = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                return
+            last_err = f"HTTP {e.code}"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(0.2)
+    raise ProbeError(f"server at {url} not ready within {timeout:.1f}s ({last_err})")
+
+
+def stop_server(proc: Optional[subprocess.Popen]) -> None:
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        proc.terminate()
+    try:
+        proc.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait()
+
+
+def run_steps(browser: CDPBrowser, steps: list[dict[str, Any]], timeout: float) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps, 1):
+        action = step.get("action", "")
+        st_timeout = float(step.get("timeout", timeout))
+        entry: dict[str, Any] = {"step": idx, "action": action, "status": "ok"}
+        try:
+            if action == "goto":
+                browser.goto(step["url"], timeout=st_timeout)
+            elif action == "reload":
+                browser.reload(timeout=st_timeout)
+            elif action == "click":
+                browser.click(step["selector"], timeout=st_timeout)
+            elif action == "fill":
+                browser.fill(step["selector"], str(step.get("value", "")), timeout=st_timeout)
+            elif action == "wait":
+                if "ms" in step:
+                    browser.drain_events(float(step["ms"]) / 1000.0)
+                elif "selector" in step:
+                    sel = json.dumps(step["selector"])
+                    browser.wait_for(f"Boolean(document.querySelector({sel}))", timeout=st_timeout)
+                elif "text" in step:
+                    needle = json.dumps(step["text"])
+                    browser.wait_for(f"(document.body && document.body.innerText || '').includes({needle})", timeout=st_timeout)
+                else:
+                    raise ProbeError("wait requires ms, selector, or text")
+            elif action == "assert-text":
+                needle = str(step["contains"])
+                sel = step.get("selector")
+                if sel:
+                    sel_js = json.dumps(sel)
+                    text = browser.eval(f"(document.querySelector({sel_js})?.innerText) ?? ''") or ""
+                else:
+                    text = browser.eval("(document.body && document.body.innerText) || ''") or ""
+                if needle not in text:
+                    raise ProbeError(f"text {needle!r} not found in {sel or 'body'}")
+                entry["matched"] = needle
+            elif action == "assert-absent":
+                needle = str(step["contains"])
+                text = browser.eval("(document.body && document.body.innerText) || ''") or ""
+                if needle in text:
+                    raise ProbeError(f"unexpected text {needle!r} still present in body")
+            elif action == "assert-selector":
+                sel = step["selector"]
+                sel_js = json.dumps(sel)
+                count = int(browser.eval(f"document.querySelectorAll({sel_js}).length") or 0)
+                min_n = int(step.get("min", 1))
+                if count < min_n:
+                    raise ProbeError(f"selector {sel!r} matched {count} elements (expected >= {min_n})")
+                entry["count"] = count
+            elif action == "screenshot":
+                entry["path"] = browser.screenshot(step["path"])
+            elif action == "eval":
+                entry["value"] = browser.eval(step["expr"], timeout=st_timeout)
+            else:
+                raise ProbeError(f"unknown step action: {action!r}")
+        except Exception as e:
+            entry["status"] = "fail"
+            entry["error"] = str(e)
+            results.append(entry)
+            break
+        results.append(entry)
+    return results
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        description="Zero-dependency headless Chrome UI probe for React/Vue/web apps.",
+        epilog='Step actions: goto(url), reload, click(selector), fill(selector,value), wait(ms|selector|text), assert-text(contains,[selector]), assert-absent(contains), assert-selector(selector,[min]), screenshot(path), eval(expr).',
+    )
+    ap.add_argument("--url", required=True, help="Local URL to open (e.g. http://127.0.0.1:4173)")
+    ap.add_argument("--serve", help="Optional command to launch the local server (killed cleanly on exit)")
+    ap.add_argument("--cwd", help="Working directory for --serve")
+    ap.add_argument("--steps", help="JSON array of interaction/assertion steps")
+    ap.add_argument("--steps-file", help="Path to JSON file containing steps array")
+    ap.add_argument("--wait-text", help="Wait for this text to render on initial load before running steps")
+    ap.add_argument("--screenshot", help="Save final PNG screenshot to this path")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=800)
+    ap.add_argument("--timeout", type=float, default=15.0)
+    ap.add_argument("--allow-console-errors", action="store_true")
+    ap.add_argument("--allow-failed-requests", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    steps: list[dict[str, Any]] = []
+    if args.steps_file:
+        try:
+            steps = json.load(open(args.steps_file, encoding="utf-8"))
+        except Exception as e:
+            sys.stderr.write(f"ui-probe: invalid --steps-file: {e}\n")
+            return 2
+    elif args.steps:
+        try:
+            steps = json.loads(args.steps)
+        except Exception as e:
+            sys.stderr.write(f"ui-probe: invalid --steps JSON: {e}\n")
+            return 2
+
+    chrome = find_chrome()
+    if not chrome:
+        msg = "no Chrome or Playwright Chromium binary found (set CHROME=/path/to/chrome)"
+        if args.json:
+            print(json.dumps({"status": "UNAVAILABLE", "error": msg}, indent=2))
+        else:
+            sys.stderr.write(f"ui-probe: {msg}\n")
+        return 2
+
+    srv_proc: Optional[subprocess.Popen] = None
+    step_results: list[dict[str, Any]] = []
+    shot_path: Optional[str] = None
+    title = ""
+    body_excerpt = ""
+    fatal_error: Optional[str] = None
+    console_errors: list[str] = []
+    console_warnings: list[str] = []
+    page_errors: list[str] = []
+    failed_requests: list[dict[str, Any]] = []
+
+    try:
+        if args.serve:
+            srv_proc = subprocess.Popen(
+                args.serve,
+                shell=True,
+                cwd=args.cwd or os.getcwd(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            wait_http_ready(args.url, timeout=args.timeout)
+
+        with CDPBrowser(width=args.width, height=args.height, chrome=chrome) as b:
+            b.goto(args.url, timeout=args.timeout)
+            if args.wait_text:
+                needle = json.dumps(args.wait_text)
+                b.wait_for(f"(document.body && document.body.innerText || '').includes({needle})", timeout=args.timeout)
+            if steps:
+                step_results = run_steps(b, steps, timeout=args.timeout)
+            b.drain_events(0.3)
+            title = str(b.eval("document.title || ''") or "")
+            body_text = str(b.eval("(document.body && document.body.innerText) || ''") or "").strip()
+            body_excerpt = body_text[:400]
+            if args.screenshot:
+                shot_path = b.screenshot(args.screenshot)
+            console_errors = list(b.console_errors)
+            console_warnings = list(b.console_warnings)
+            page_errors = list(b.page_errors)
+            failed_requests = list(b.failed_requests)
+    except Exception as e:
+        fatal_error = str(e)
+    finally:
+        stop_server(srv_proc)
+
+    step_failures = [s for s in step_results if s.get("status") != "ok"]
+    problems: list[str] = []
+    if fatal_error:
+        problems.append(fatal_error)
+    if step_failures:
+        problems.extend(f"step {s['step']} ({s['action']}): {s.get('error')}" for s in step_failures)
+    if page_errors:
+        problems.append(f"{len(page_errors)} uncaught page error(s)")
+    if console_errors and not args.allow_console_errors:
+        problems.append(f"{len(console_errors)} console.error(s)")
+    if failed_requests and not args.allow_failed_requests:
+        problems.append(f"{len(failed_requests)} failed HTTP/network request(s)")
+
+    status = "PASS" if not problems else "FAIL"
+    payload = {
+        "status": status,
+        "url": args.url,
+        "title": title,
+        "steps": step_results,
+        "console_errors": console_errors,
+        "console_warnings": console_warnings,
+        "page_errors": page_errors,
+        "failed_requests": failed_requests,
+        "screenshot": shot_path,
+        "body_excerpt": body_excerpt,
+        "problems": problems,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"UI-PROBE: {status} ({args.url}) · steps={len(step_results)} "
+            f"console_errors={len(console_errors)} page_errors={len(page_errors)} "
+            f"failed_requests={len(failed_requests)} warnings={len(console_warnings)}"
+        )
+        if shot_path:
+            print(f"  screenshot: {shot_path}")
+        for err in page_errors[:5]:
+            print(f"  PAGEERROR: {err}")
+        for err in console_errors[:5]:
+            print(f"  CONSOLE.ERROR: {err}")
+        for req in failed_requests[:5]:
+            print(f"  HTTP-FAIL: {req['status']} {req['url']} ({req['reason']})")
+        for p in problems:
+            print(f"  FAIL: {p}")
+
+    return 0 if status == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

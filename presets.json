@@ -1,0 +1,220 @@
+{
+ "_capability_note": "VERIFIED 2026-07-29 by tests/probe-preset-capabilities.sh (run it from the repo root whenever a reviewer preset changes). A reviewer must READ the repo (prompts require verifying every cited file:line) and must NOT WRITE it. Matrix: codex --sandbox read-only = reads yes / writes no (suitable). claude-sonnet, and the other `claude -p` read-only presets = reads yes / writes no (suitable); they decline honestly with a refusal when a path is outside the workspace, which is why the stage skills pass --add-dir for multi-repo working sets. antigravity (agy --mode plan) = CANNOT USE TOOLS HEADLESSLY: any read_file/command permission is auto-denied and the run returns 0 BYTES WITH EXIT 0 — a silent failure a reviewer loop can mistake for a clean review (run-model.sh now exits 6 on empty output). It can only reason about text pasted into the prompt, so it is TEXT-ONLY: never use it where the prompt requires opening files. Adding --dangerously-skip-permissions restores reading BUT ALSO ALLOWS WRITING — plan mode does NOT prevent edits (it created and overwrote files in testing, even with --sandbox), so it is NOT safe for a read-only reviewer.",
+ "_comment": "Preset model commands for the agora skill suite. The prompt is delivered on STDIN (`cat <prompt> | <cmd>`) by default; if a preset's cmd contains the `{prompt_file}` placeholder, run-model.sh substitutes the prompt-file path instead — for arg-based CLIs like `agy` (Antigravity), which take the prompt as an argument, not on stdin. `claude: true` marks presets valid as author (agent A). Reviewers use read-only modes (codex `--sandbox read-only`, agy `--mode plan`); *-write variants can edit files. PROFILE-EXPLICIT PRESETS: `claude-work-*` UNSET CLAUDE_CONFIG_DIR (`env -u`) so the default/work profile is used; setting the variable explicitly to $HOME/.claude makes Claude Code key its keychain credential differently and report 'Not logged in' even when the default profile is logged in (observed 2026-09-09) and `claude-personal-*` pin $HOME/.claude-personal. The bare `claude*` presets inherit CLAUDE_CONFIG_DIR from the calling session, so when Claude Code itself runs under one profile they silently use that profile. Use the explicit ones when the profile matters (e.g. to spend one account's limit before the other).",
+ "presets": {
+  "codex": {
+   "cmd": "codex exec --skip-git-repo-check --sandbox read-only --model gpt-5.6-sol -c model_reasoning_effort=high",
+   "claude": false
+  },
+  "codex-write": {
+   "cmd": "codex exec --skip-git-repo-check --model gpt-6-astra -c model_reasoning_effort=high",
+   "claude": false
+  },
+  "antigravity": {
+   "cmd": "agy --print \"$(cat {prompt_file})\" --model gemini-3.6-flash-high --mode plan --print-timeout 30m",
+   "claude": false
+  },
+  "antigravity-write": {
+   "cmd": "agy --print \"$(cat {prompt_file})\" --model gemini-3.6-flash-high --dangerously-skip-permissions --print-timeout 30m",
+   "claude": false
+  },
+  "agy-opus": {
+   "cmd": "agy --print \"$(cat {prompt_file})\" --model claude-opus-5-5-high --mode plan --print-timeout 30m",
+   "claude": true
+  },
+  "agy-opus-write": {
+   "cmd": "agy --print \"$(cat {prompt_file})\" --model claude-opus-5-5-high --dangerously-skip-permissions --print-timeout 30m",
+   "claude": true
+  },
+  "claude": {
+   "cmd": "claude -p",
+   "claude": true
+  },
+  "claude-write": {
+   "cmd": "claude -p --dangerously-skip-permissions",
+   "claude": true
+  },
+  "claude-personal": {
+   "cmd": "CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude -p",
+   "claude": true
+  },
+  "claude-personal-write": {
+   "cmd": "CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude -p --dangerously-skip-permissions",
+   "claude": true
+  },
+  "claude-opus": {
+   "cmd": "claude -p --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-opus-write": {
+   "cmd": "claude -p --dangerously-skip-permissions --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-sonnet": {
+   "cmd": "claude -p --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-sonnet-write": {
+   "cmd": "claude -p --dangerously-skip-permissions --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-work": {
+   "cmd": "env -u CLAUDE_CONFIG_DIR claude -p",
+   "claude": true
+  },
+  "claude-work-write": {
+   "cmd": "env -u CLAUDE_CONFIG_DIR claude -p --dangerously-skip-permissions",
+   "claude": true
+  },
+  "claude-work-opus": {
+   "cmd": "env -u CLAUDE_CONFIG_DIR claude -p --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-work-opus-write": {
+   "cmd": "env -u CLAUDE_CONFIG_DIR claude -p --dangerously-skip-permissions --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-work-sonnet": {
+   "cmd": "env -u CLAUDE_CONFIG_DIR claude -p --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-work-sonnet-write": {
+   "cmd": "env -u CLAUDE_CONFIG_DIR claude -p --dangerously-skip-permissions --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-personal-opus": {
+   "cmd": "CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude -p --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-personal-opus-write": {
+   "cmd": "CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude -p --dangerously-skip-permissions --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-personal-sonnet": {
+   "cmd": "CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude -p --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-personal-sonnet-write": {
+   "cmd": "CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude -p --dangerously-skip-permissions --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-auto": {
+   "cmd": "claude-dispatch",
+   "claude": true
+  },
+  "claude-auto-write": {
+   "cmd": "claude-dispatch --dangerously-skip-permissions",
+   "claude": true
+  },
+  "claude-auto-opus": {
+   "cmd": "claude-dispatch --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-auto-opus-write": {
+   "cmd": "claude-dispatch --dangerously-skip-permissions --model claude-opus-5 --effort high",
+   "claude": true
+  },
+  "claude-auto-sonnet": {
+   "cmd": "claude-dispatch --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-auto-sonnet-write": {
+   "cmd": "claude-dispatch --dangerously-skip-permissions --model claude-sonnet-5",
+   "claude": true
+  },
+  "claude-auto-fable": {
+   "cmd": "claude-dispatch --model claude-fable-5-2 --effort high",
+   "claude": true
+  }
+ },
+ "_fallback_note": "fallbacks: ordered alternates tried ONLY on a usage/rate limit. Targets are always EXPLICIT account presets (claude-work = ~/.claude, claude-personal = ~/.claude-personal), never the bare `claude` preset, whose account depends on the caller's CLAUDE_CONFIG_DIR and is therefore not a reliable fallback. Tier (opus/sonnet/plain) and read/write kind are preserved, so a fallback never gains write access or changes reasoning depth. run-model.sh prints ANSWERED-BY when a fallback answers.",
+ "fallbacks": {
+  "codex": [
+   "claude-work",
+   "claude-personal"
+  ],
+  "codex-write": [
+   "claude-work-write",
+   "claude-personal-write"
+  ],
+  "antigravity": [
+   "claude-work",
+   "claude-personal"
+  ],
+  "antigravity-write": [
+   "claude-work-write",
+   "claude-personal-write"
+  ],
+  "agy-opus": [
+   "claude-personal-opus",
+   "claude-work-opus",
+   "claude-work-sonnet"
+  ],
+  "agy-opus-write": [
+   "claude-personal-opus-write",
+   "claude-work-opus-write",
+   "claude-work-sonnet-write"
+  ],
+  "claude": [
+   "claude-work",
+   "claude-personal"
+  ],
+  "claude-write": [
+   "claude-work-write",
+   "claude-personal-write"
+  ],
+  "claude-personal": [
+   "claude-work"
+  ],
+  "claude-personal-write": [
+   "claude-work-write"
+  ],
+  "claude-opus": [
+   "claude-work-opus",
+   "claude-personal-opus"
+  ],
+  "claude-opus-write": [
+   "claude-work-opus-write",
+   "claude-personal-opus-write"
+  ],
+  "claude-sonnet": [
+   "claude-work-sonnet",
+   "claude-personal-sonnet"
+  ],
+  "claude-sonnet-write": [
+   "claude-work-sonnet-write",
+   "claude-personal-sonnet-write"
+  ],
+  "claude-work": [
+   "claude-personal"
+  ],
+  "claude-work-write": [
+   "claude-personal-write"
+  ],
+  "claude-work-opus": [
+   "claude-personal-opus"
+  ],
+  "claude-work-opus-write": [
+   "claude-personal-opus-write"
+  ],
+  "claude-work-sonnet": [
+   "claude-personal-sonnet"
+  ],
+  "claude-work-sonnet-write": [
+   "claude-personal-sonnet-write"
+  ],
+  "claude-personal-opus": [
+   "claude-work-opus"
+  ],
+  "claude-personal-opus-write": [
+   "claude-work-opus-write"
+  ],
+  "claude-personal-sonnet": [
+   "claude-work-sonnet"
+  ],
+  "claude-personal-sonnet-write": [
+   "claude-work-sonnet-write"
+  ]
+ },
+ "_account_note": "ACCOUNT CHOICE. The claude-auto-* presets run claude-dispatch (the plugin's bin/), which tries the COMPANY account first and falls back to the personal account when the company one is rate limited, remembering the reset time in ~/.claude/dispatch-state.json. Prefer them over the bare claude-* presets, which silently inherit CLAUDE_CONFIG_DIR from the calling session, and over the claude-work-*/claude-personal-* presets, which pin one account and fail outright when it is limited. Pin a profile explicitly only when the account itself is the point of the run."
+}

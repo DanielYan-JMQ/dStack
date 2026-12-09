@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# On PATH from the plugin's bin/. Runs the doc module's store script from wherever the plugin is installed.
+exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/modules/document/scripts/doc-store.py" "$@"

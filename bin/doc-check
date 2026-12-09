@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""
+doc-check — check that a document has every section of its type's skeleton, in order.
+
+The skeleton is modules/document/standards/<type>/skeleton.md. Its `## ` headings are the sections
+a document of that type must have, in that order. Extra `## ` headings in the document are allowed
+between them (a doc may add a section the skeleton does not name); a missing or misplaced one is an
+error. The `# ` title line must be present too. A label line of the skeleton (`Risks:`, `Files:`: a
+capitalized word and a colon, alone on its line) must start a line in the same section of the doc;
+the labels above the skeleton's `Not used for` line are all or none (a bug brief has none of them).
+
+Usage:
+  doc-check --type brief --file docs/agora/<slug>/outputs/requirement.md
+  doc-check --type brief --file … --json
+
+Exit: 0 every section present, in order · 2 usage (unknown type, missing file) · 3 a section is
+missing or out of order, or a label line is missing.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+H2 = re.compile(r"^##\s+(.+?)\s*$")
+FENCE = re.compile(r"^(```|~~~)")
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8-sig") as fh:      # utf-8-sig drops a BOM
+        lines = fh.read().splitlines()
+    if lines and lines[0].strip() == "---":            # skip YAML frontmatter
+        for k in range(1, len(lines)):
+            if lines[k].strip() == "---":
+                return lines[k + 1:]
+    return lines
+
+
+def headings(lines):
+    out, fence = [], None
+    for line in lines:
+        m = FENCE.match(line)
+        if m:
+            mark = m.group(1)
+            if fence is None:
+                closed_same_line = line.count(mark) >= 2 and line.rstrip().endswith(mark) and len(line.strip()) > len(mark)
+                if not closed_same_line:
+                    fence = mark
+            elif mark == fence:
+                fence = None
+            continue
+        if fence:
+            continue
+        h = H2.match(line)
+        if h:
+            out.append(h.group(1).strip().lower())
+    return out
+
+
+LABEL = re.compile(r"^([A-Z][A-Za-z ]+):\s*$")
+
+
+def sections(lines):
+    """Map each `## ` heading (lower case) to its body lines, outside code fences."""
+    out, cur, fence = {}, None, None
+    for line in lines:
+        if FENCE.match(line):
+            fence = None if fence else line[:3]
+        h = None if fence else H2.match(line)
+        if h:
+            cur = h.group(1).strip().lower(); out[cur] = []
+        elif cur is not None:
+            out[cur].append(line)
+    return out
+
+
+def has_title(lines):
+    for line in lines:
+        if line.strip():
+            return line.startswith("# ")
+    return False
+
+
+def lcs(want, have):
+    """The headings of want that appear in have in the same order, as long as possible."""
+    n, m = len(want), len(have)
+    t = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            t[i][j] = t[i + 1][j + 1] + 1 if want[i] == have[j] else max(t[i + 1][j], t[i][j + 1])
+    keep, i, j = set(), 0, 0
+    while i < n and j < m:
+        if want[i] == have[j]:
+            keep.add(i); i += 1; j += 1
+        elif t[i + 1][j] >= t[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return keep
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Check a document's sections against its type's skeleton.")
+    ap.add_argument("--type", required=True)
+    ap.add_argument("--file", required=True)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    skel = os.path.join(ROOT, "modules", "document", "standards", a.type, "skeleton.md")
+    if not os.path.isfile(skel):
+        sys.stderr.write("doc-check: no skeleton for type %r (%s)\n" % (a.type, skel))
+        return 2
+    if not os.path.isfile(a.file):
+        sys.stderr.write("doc-check: no file %s\n" % a.file)
+        return 2
+    try:
+        want = headings(read_lines(skel))
+        lines = read_lines(a.file)
+    except UnicodeDecodeError:
+        sys.stderr.write("doc-check: %s is not UTF-8 text\n" % a.file)
+        return 2
+    have = headings(lines)
+    problems = []                                        # (label, text)
+    if not has_title(lines):
+        problems.append(("TITLE", "the first line is not a `# ` title line"))
+    wanted_in_have = [h for h in have if h in want]
+    keep = lcs(want, wanted_in_have)
+    for i, w in enumerate(want):
+        if i in keep:
+            continue
+        if w in have:
+            problems.append(("ORDER", "section %r is out of order" % w))
+        else:
+            problems.append(("MISSING", "section %r is missing" % w))
+    skel_secs, doc_secs = sections(read_lines(skel)), sections(lines)
+    for sec, body in skel_secs.items():
+        if sec not in doc_secs:
+            continue
+        skip = set()
+        cut = next((i for i, l in enumerate(body) if "Not used for" in l), -1)
+        if cut > 0:
+            above = [LABEL.match(l).group(1) for l in body[:cut] if LABEL.match(l)]
+            none_there = not any(l.startswith(x + ":") for x in above for l in doc_secs[sec])
+            if none_there or any(l.startswith("Not used for") for l in doc_secs[sec]):
+                skip = set(range(cut))
+        for i, line in enumerate(body):
+            m = None if i in skip else LABEL.match(line)
+            if m and not any(l.startswith(m.group(1) + ":") for l in doc_secs[sec]):
+                problems.append(("LABEL", "section %r has no %r line" % (sec, m.group(1) + ":")))
+    if a.json:
+        print(json.dumps({"type": a.type, "file": a.file, "ok": not problems,
+                          "problems": [{"kind": k, "text": t} for k, t in problems]}))
+    else:
+        for k, t in problems:
+            print("%s: %s" % (k, t))
+        print("DOC-CHECK: %s" % ("FAIL (exit 3)" if problems else "OK"))
+    return 3 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

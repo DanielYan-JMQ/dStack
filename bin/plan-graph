@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""
+plan-graph — file-overlap and concurrency analysis across implementation plans.
+
+"One plan = at most one story" is a good authoring rule, but it says nothing about FILES. In a real
+run, four of five plans edited the same Blade template: plan 1's implementer had to pull work forward
+from plan 2 (the markup it ported called a function plan 2 was supposed to add), leaving plan 2 with
+no code to write, and the operator worked out by hand that plan 4 was file-disjoint and could run in
+parallel. Nothing computed either fact, though the plans state their own files.
+
+Reads each plan's `#### Files to Create / Modify` table and reports:
+  * which plans share files, and which file is the worst offender;
+  * **concurrency groups** — sets of plans that touch no common file and can be implemented in
+    parallel; plans that share a file must run in their authored order, never concurrently;
+  * **pull-forward risk** — a file owned by several plans is where an earlier implementer gets forced
+    to implement a later plan's behaviour.
+
+Usage:
+  plan-graph --plans-dir docs/agora/<feature>/outputs/implementation_plans [--json] [--strict]
+  plan-graph --plans-dir docs/agora/<feature>/outputs/tasks [--json] [--strict]
+
+  Either directory convention is accepted — v1 (docs/agora) `outputs/implementation_plans` or
+  v2 (SDD) `outputs/tasks`; the filename pattern selects the parser (see PLAN_RE / TASK_RE).
+
+  --strict also checks each shared file's `**Not in this task:**` / `**Not in this plan:**`
+  field: a shared file is DECLARED only if every plan/task that touches it names that file in
+  its own field, as a DELIMITED full-path match, or a DELIMITED bare-basename match when that
+  basename is UNAMBIGUOUS among the shared files being checked (see file_declared() for the
+  exact rule). Prints the declared/undeclared classification per shared file and exits 3 if any
+  shared file is UNDECLARED, or any plan/task has no parsed 'Files to Create / Modify' rows
+  (underspecified) — either condition makes the plan set unsafe to hand to parallel
+  implementers. Composes with --json (adds "shared_declared" / "undeclared" / "underspecified"
+  fields); without --strict, --json output is unchanged.
+
+  plan-graph --plans-dir docs/agora/<feature>/outputs/plan [--json] [--strict] [--repos a,b]
+
+  v3 (prd suite) step files `step-<id>.md` add a cross-repo DAG. Each step declares
+  `**Repo:** <label>` and `**Depends on:** ST-1, ST-2 (contract-only) | None`, plus
+  `**Delivers:**` / `**Implements:**` / `**Consumes:**` id lists. For steps:
+    * files are keyed `<repo>:<path>`, so the same relative path in two repos is NOT shared;
+    * **waves** are topological levels over HARD dependencies only — a `(contract-only)` edge
+      records that the step builds against the contract (a mock) and does not order it;
+    * --strict also fails on a step with no Repo (NO REPO), a dependency on a step that does not
+      exist (UNKNOWN DEPENDENCY), text in `Depends on:` that is not `ST-N [(contract-only)]`
+      (UNPARSED DEPENDENCY — separators `,` `;` `and` are fine), a dependency cycle (CYCLE), and —
+      with --repos — a Repo label outside the working set (UNKNOWN REPO).
+    * --json adds "steps" (per step: title, repo, deps [{id, kind}], delivers, implements,
+      consumes, files) and "waves".
+
+Exit: 0 ok · 2 no plans found · 3 (--strict only) undeclared overlap or underspecified plan/task,
+or (steps) a DAG error.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+# Two plan-file naming schemes are accepted, both with an id of N or fix-NN:
+#   v1 (docs/agora):  <anything>implementation-plan-<id>.md  (matched anywhere in the filename)
+#   v2 (sdd tasks):   task-<id>.md                            (id must START the basename)
+PLAN_RE = re.compile(r"implementation-plan-(?P<id>[0-9]+|fix-[0-9]+)\.md$")
+TASK_RE = re.compile(r"^task-(?P<id>[0-9]+|fix-[0-9]+)\.md$")
+STEP_RE = re.compile(r"^step-(?P<id>[0-9]+|fix-[0-9]+)\.md$")
+DEP_TOKEN_RE = re.compile(r"^ST-(?P<id>[0-9]+|fix-[0-9]+)\s*(?P<co>\(contract-only\))?\.?$", re.I)
+DEP_SPLIT_RE = re.compile(r"\s*(?:,|;|\band\b|\+)\s*", re.I)
+TRACE_ID_RE = re.compile(r"\b[A-Z]{1,4}-[0-9]+(?:\.AC-[0-9]+)?\b")
+META_RE = re.compile(r"^\*\*(Repo|Depends on|Delivers|Implements|Consumes):\*\*\s*(.*)$", re.I)
+TITLE_RE = re.compile(r"^#{1,4}\s+Step\s+[^:]+:\s*(.+)$", re.I)
+FILES_HEADING_RE = re.compile(r"^####\s+Files to Create\s*/\s*Modify\s*$", re.I)
+NEXT_HEADING_RE = re.compile(r"^#{1,6}\s")
+ROW_RE = re.compile(r"^\|(?P<cells>.+)\|\s*$")
+# The declaration field: v2 tasks write '**Not in this task:**', v1 plans write
+# '**Not in this plan:**' (see skills/sdd-tasks/prompts/author.md and
+# skills/tech-design/prompts/author.md). Both are accepted.
+NOT_IN_RE = re.compile(r"^\*\*Not in this (?:task|plan|step):\*\*\s*(.*)$", re.I)
+TASK_DEP_RE = re.compile(r"^\*\*Depends on:\*\*\s*(.*)$", re.I)
+TASK_STATE_RE = re.compile(r"^\*\*Shared state:\*\*\s*(.*)$", re.I)
+TASK_DEP_TOKEN_RE = re.compile(
+    r"^(?:(?:task|unit|plan)[\s-]*)?(?P<id>[0-9]+|fix-[0-9]+)\.?$", re.I
+)
+VALID_SHARED_STATES = {"none", "db", "port", "fixture", "container"}
+
+
+def parse_task_meta(path):
+    """Optional Depends on / Shared state header fields on task-*.md / implementation-plan-*.md."""
+    meta = {"deps": [], "unparsed_deps": [], "shared_state": []}
+    with open(path, errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if line.startswith("####"):
+                break
+            dm = TASK_DEP_RE.match(line)
+            if dm:
+                val = dm.group(1).strip()
+                if val.lower().strip("*_`.") in ("none", "—", "-", "n/a", ""):
+                    continue
+                for tok in DEP_SPLIT_RE.split(val.strip().strip("`")):
+                    tok = tok.strip().strip("`")
+                    if not tok:
+                        continue
+                    tm = TASK_DEP_TOKEN_RE.match(tok)
+                    if tm:
+                        raw_id = tm.group("id").lower()
+                        norm_id = raw_id if raw_id.startswith("fix-") else str(int(raw_id))
+                        if norm_id not in meta["deps"]:
+                            meta["deps"].append(norm_id)
+                    else:
+                        meta["unparsed_deps"].append(tok)
+                continue
+            sm = TASK_STATE_RE.match(line)
+            if sm:
+                raw_s = sm.group(1).split("#")[0]
+                raw_s = re.sub(r"\([^)]*\)", "", raw_s).strip().lower().replace("`", "")
+                toks = [t.strip() for t in re.split(r"[,;/\s]+", raw_s) if t.strip()]
+                meta["shared_state"] = toks
+    return meta
+
+
+def parse_step_meta(path):
+    """Header fields of a prd step file. Returns a dict; missing fields are empty."""
+    meta = {"title": "", "repo": "", "deps": [], "unparsed_deps": [], "delivers": [], "implements": [],
+            "consumes": []}
+    with open(path, errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not meta["title"]:
+                t = TITLE_RE.match(line)
+                if t:
+                    meta["title"] = t.group(1).strip()
+                    continue
+            m = META_RE.match(line)
+            if not m:
+                continue
+            field, value = m.group(1).lower(), m.group(2).strip()
+            if field == "repo":
+                meta["repo"] = value.strip("` ")
+            elif field == "depends on":
+                # Tokenise, never scan: "ST-1 and ST-2 (contract-only)" is two edges, and free text
+                # ("after the migration") is an error, not something to skip silently.
+                if value.strip().lower().strip("*_`.") in ("none", "—", "-", "n/a", ""):
+                    continue
+                for tok in DEP_SPLIT_RE.split(value.strip().strip("`")):
+                    if not tok:
+                        continue
+                    dm = DEP_TOKEN_RE.match(tok.strip())
+                    if dm:
+                        meta["deps"].append({"id": dm.group("id").lower(),
+                                             "kind": "contract-only" if dm.group("co") else "hard"})
+                    else:
+                        meta["unparsed_deps"].append(tok.strip())
+            else:
+                meta[field] = TRACE_ID_RE.findall(value)
+    return meta
+
+
+def find_cycle(nodes, edges):
+    """Return one cycle as a list of ids (first == last), or None. edges: id -> [dep ids]."""
+    WHITE, GREY, BLACK = 0, 1, 2
+    color = {n: WHITE for n in nodes}
+    stack = []
+
+    def visit(n):
+        color[n] = GREY
+        stack.append(n)
+        for d in edges.get(n, []):
+            if d not in color:
+                continue
+            if color[d] == GREY:
+                return stack[stack.index(d):] + [d]
+            if color[d] == WHITE:
+                c = visit(d)
+                if c:
+                    return c
+        stack.pop()
+        color[n] = BLACK
+        return None
+
+    for n in nodes:
+        if color[n] == WHITE:
+            c = visit(n)
+            if c:
+                return c
+    return None
+
+
+def parse_plan_files(path):
+    """Extract the file paths from a plan's 'Files to Create / Modify' table."""
+    files, in_table = [], False
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if FILES_HEADING_RE.match(line):
+                in_table = True
+                continue
+            if in_table:
+                if NEXT_HEADING_RE.match(line):
+                    break
+                m = ROW_RE.match(line.strip())
+                if not m:
+                    continue
+                cells = [c.strip() for c in m.group("cells").split("|")]
+                if not cells:
+                    continue
+                first = cells[0].strip().strip("`").strip()
+                # skip header and separator rows
+                if not first or first.lower() == "file" or set(first) <= set("-: "):
+                    continue
+                files.append(first)
+    return files
+
+
+def parse_not_in_field(path):
+    """Extract the '**Not in this task:**' / '**Not in this plan:**' field's free text.
+
+    The field is a bold-prefixed prose paragraph (see the author prompts): it starts at the
+    '**Not in this task/plan:**' marker and its content runs to whichever comes first — a blank
+    line or the next Markdown heading — matching how the format always follows the field with a
+    blank line and then a '####' heading. Returns "" if the file has no such field.
+    """
+    # A bullet list right after the field belongs to it, even past one blank line: authors write
+    # "Shared files:" as several bullets (PROJ-316 had to merge two such bullets into one line by
+    # hand to pass --strict). The field still ends at a heading, the next **Field:** line, or a
+    # blank line followed by a non-bullet paragraph.
+    parts, collecting, after_blank = [], False, False
+    with open(path, errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            if not collecting:
+                m = NOT_IN_RE.match(line.strip())
+                if m:
+                    collecting = True
+                    parts.append(m.group(1))
+                continue
+            st = line.strip()
+            if NEXT_HEADING_RE.match(line) or re.match(r"^\*\*[^*]+:\*\*", st):
+                break
+            if not st:
+                if after_blank:
+                    break
+                after_blank = True
+                continue
+            if after_blank and not re.match(r"^[-*+]\s", st):
+                break
+            after_blank = False
+            parts.append(st)
+    return " ".join(p for p in parts if p)
+
+
+# A DELIMITED occurrence: bounded by non-filename characters, so a match can't be a substring
+# hit inside a longer filename or path. The character immediately before the match (if any) must
+# NOT be one that can appear inside a file path ([A-Za-z0-9_./-]) — this is what rejects a
+# basename found embedded in a different path (`src/B/Config.php`'s basename is preceded by `/`)
+# as well as a longer filename that merely ends the same way (`LegacyConfig.php` — the char
+# before `Config.php` is `y`). The character immediately after (if any) must NOT be a bare
+# word/identifier character ([A-Za-z0-9_]) — this rejects a longer filename that starts the same
+# way (`Config.phpX`), while still allowing `.`/`/`/`-` after (e.g. a trailing punctuation mark).
+def _delimited_search(pattern_text, field_text):
+    """True if `pattern_text` occurs in `field_text`, delimited (see module comment above)."""
+    if not pattern_text:
+        return False
+    rx = re.compile(r"(?<![A-Za-z0-9_./-])" + re.escape(pattern_text) + r"(?![A-Za-z0-9_])")
+    return rx.search(field_text) is not None
+
+
+def file_declared(field_text, filepath, ambiguous_basenames):
+    """Is `filepath` declared in a plan/task's '**Not in this ...**' field text?
+
+    Two ways to declare a file, both requiring a DELIMITED occurrence (see _delimited_search so a
+    match can't be a substring hit inside an unrelated, longer filename or a different path):
+      1. The file's FULL path appears, delimited — always counts.
+      2. The file's bare BASENAME appears, delimited — counts only when that basename is
+         UNAMBIGUOUS among the shared files under analysis (`ambiguous_basenames`, computed by the
+         caller from the current shared-file set). Two distinct shared paths with the same
+         basename (e.g. `src/A/Config.php` and `src/B/Config.php`) can't be told apart by a bare
+         "Config.php" mention, so a bare mention declares NEITHER — the field must spell out the
+         full path to disambiguate.
+    """
+    if not field_text:
+        return False
+    if _delimited_search(filepath, field_text):
+        return True
+    base = os.path.basename(filepath)
+    if base and base not in ambiguous_basenames and _delimited_search(base, field_text):
+        return True
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--plans-dir", required=True)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 3 if any shared file is undeclared on either side's "
+                         "'Not in this task/plan' field, or any plan/task has no parsed "
+                         "'Files to Create / Modify' rows (underspecified)")
+    ap.add_argument("--repos", default="",
+                    help="comma-separated repo labels of the working set (steps only); with "
+                         "--strict, a step whose Repo is not listed fails")
+    args = ap.parse_args()
+
+    d = os.path.abspath(args.plans_dir)
+    if not os.path.isdir(d):
+        sys.stderr.write("plan-graph: no such directory: %s\n" % d)
+        return 2
+
+    plans = {}
+    paths = {}
+    steps = {}          # prd step files only: id -> meta (repo, deps, delivers, ...)
+    task_meta = {}      # non-step tasks/plans: id -> optional {deps, unparsed_deps, shared_state}
+    for fn in sorted(os.listdir(d)):
+        sm = STEP_RE.match(fn)
+        m = PLAN_RE.search(fn) or TASK_RE.match(fn) or sm
+        if not m:
+            continue
+        pid = m.group("id")
+        if pid == "0":
+            continue  # Plan 0 is a pre-check: no code, no files
+        if sm and "(withdrawn)" in parse_step_meta(os.path.join(d, fn))["title"].lower():
+            continue  # a withdrawn step keeps its file and number, but is not part of the plan
+        paths[pid] = os.path.join(d, fn)
+        plans[pid] = parse_plan_files(paths[pid])
+        if sm:
+            meta = parse_step_meta(paths[pid])
+            steps[pid] = meta
+            # A step touches exactly one repo: key its files by repo, so the same relative path
+            # in two repos is two different files.
+            if meta["repo"]:
+                plans[pid] = ["%s:%s" % (meta["repo"], f) for f in plans[pid]]
+        else:
+            task_meta[pid] = parse_task_meta(paths[pid])
+    step_mode = bool(steps)
+
+    def name(p):
+        return ("ST-" + p) if step_mode else ("plan " + p)
+
+    def path_part(f):
+        # the Not-in declaration names the path inside the step's repo, without the repo prefix
+        return f.split(":", 1)[1] if (step_mode and ":" in f) else f
+
+    if not plans:
+        sys.stderr.write("plan-graph: no implementation plans found in %s\n" % d)
+        return 2
+
+    def key(p):
+        return (1, p) if p.startswith("fix") else (0, int(p))
+    order = sorted(plans, key=key)
+
+    # file -> plans that touch it
+    owners = {}
+    for p in order:
+        for f in plans[p]:
+            owners.setdefault(f, []).append(p)
+    shared = {f: ps for f, ps in owners.items() if len(ps) > 1}
+
+    # --strict: is every shared file declared, on every side that touches it, in that plan/task's
+    # '**Not in this task/plan:**' field? A file is undeclared if ANY owner omits it. A basename
+    # shared by two-plus DISTINCT shared paths (e.g. src/A/Config.php and src/B/Config.php) is
+    # ambiguous: a bare mention of it can't disambiguate, so it never counts as a declaration.
+    basename_owners = {}
+    for f in shared:
+        basename_owners.setdefault(os.path.basename(f), set()).add(f)
+    ambiguous_basenames = {b for b, fs in basename_owners.items() if len(fs) > 1}
+
+    not_in_text = {p: parse_not_in_field(paths[p]) for p in order}
+    shared_declared, undeclared = {}, {}
+    for f in sorted(shared):
+        ps = shared[f]
+        omitted_by = [p for p in ps if not file_declared(not_in_text[p], path_part(f), ambiguous_basenames)]
+        if omitted_by:
+            undeclared[f] = omitted_by
+        else:
+            shared_declared[f] = ps
+    underspecified = [p for p in order if not plans[p]]
+    strict_fail = bool(undeclared or underspecified)
+
+    # Steps only: the cross-repo DAG. Waves are topological levels over HARD dependencies; a
+    # contract-only edge means "built against the contract (mock)" and does not order the steps.
+    dag_errors = {"no_repo": [], "unknown_dependency": [], "unknown_repo": [], "cycle": [],
+                  "unparsed_dependency": []}
+    waves = []
+    if step_mode:
+        known_repos = [r.strip() for r in args.repos.split(",") if r.strip()]
+        for p in order:
+            meta = steps[p]
+            if not meta["repo"]:
+                dag_errors["no_repo"].append(p)
+            elif known_repos and meta["repo"] not in known_repos:
+                dag_errors["unknown_repo"].append((p, meta["repo"]))
+            for dep in meta["deps"]:
+                if dep["id"] not in steps:
+                    dag_errors["unknown_dependency"].append((p, dep["id"]))
+            for tok in meta["unparsed_deps"]:
+                dag_errors["unparsed_dependency"].append((p, tok))
+        hard = {p: [dep["id"] for dep in steps[p]["deps"] if dep["kind"] == "hard" and dep["id"] in steps]
+                for p in order}
+        cyc = find_cycle(order, hard)
+        if cyc:
+            dag_errors["cycle"] = cyc
+        else:
+            level = {}
+
+            def lvl(p):
+                if p not in level:
+                    level[p] = 0 if not hard[p] else 1 + max(lvl(q) for q in hard[p])
+                return level[p]
+            for p in order:
+                lvl(p)
+            for i in range(max(level.values()) + 1 if level else 0):
+                waves.append([p for p in order if level[p] == i])
+        if any(dag_errors.values()):
+            strict_fail = True
+
+    # Pairwise overlap.
+    overlaps = []
+    for i, a in enumerate(order):
+        for b in order[i + 1:]:
+            common = sorted(set(plans[a]) & set(plans[b]))
+            if common:
+                overlaps.append({"a": a, "b": b, "files": common})
+
+    # Optional task/plan dependency + shared-state metadata (non-step mode).
+    task_dag_errors = {
+        "unknown_dependency": [],
+        "self_dependency": [],
+        "unparsed_dependency": [],
+        "invalid_shared_state": [],
+        "cycle": [],
+    }
+    has_task_deps = (not step_mode) and any(
+        task_meta[p]["deps"] or task_meta[p]["unparsed_deps"] for p in order
+    )
+    has_task_shared = (not step_mode) and any(
+        task_meta[p]["shared_state"] and task_meta[p]["shared_state"] != ["none"] for p in order
+    )
+    task_deps = {}
+    if not step_mode:
+        num_to_pid = {}
+        for k in order:
+            if not k.startswith("fix-"):
+                num_to_pid.setdefault(str(int(k)), k)
+        for p in order:
+            meta = task_meta[p]
+            valid_d = []
+            for d_id in meta["deps"]:
+                resolved_d = d_id if d_id in plans else num_to_pid.get(d_id)
+                if not resolved_d:
+                    task_dag_errors["unknown_dependency"].append((p, d_id))
+                elif resolved_d == p:
+                    task_dag_errors["self_dependency"].append(p)
+                elif resolved_d not in valid_d:
+                    valid_d.append(resolved_d)
+            for tok in meta["unparsed_deps"]:
+                task_dag_errors["unparsed_dependency"].append((p, tok))
+            st = meta["shared_state"]
+            if st:
+                bad_st = [t for t in st if t not in VALID_SHARED_STATES]
+                if bad_st or ("none" in st and len(st) > 1):
+                    task_dag_errors["invalid_shared_state"].append((p, st))
+            task_deps[p] = valid_d
+        if has_task_deps:
+            tcyc = find_cycle(order, task_deps)
+            if tcyc:
+                task_dag_errors["cycle"] = tcyc
+        if any(task_dag_errors.values()):
+            strict_fail = True
+
+    # Concurrency groups: greedy, preserving authored order (topological when task deps exist).
+    # A plan joins the earliest group >= max(dep_group + 1) whose members share no file with it
+    # and no exclusive shared external state. Groups run in sequence; members of a group may run
+    # in parallel.
+    sched_order = list(order)
+    if has_task_deps and not task_dag_errors["cycle"]:
+        indeg = {p: len(task_deps[p]) for p in order}
+        children = {p: [] for p in order}
+        for p in order:
+            for d_id in task_deps[p]:
+                children[d_id].append(p)
+        ready = sorted([p for p in order if indeg[p] == 0], key=key)
+        topo = []
+        while ready:
+            cur = ready.pop(0)
+            topo.append(cur)
+            for ch in children[cur]:
+                indeg[ch] -= 1
+                if indeg[ch] == 0:
+                    ready.append(ch)
+                    ready.sort(key=key)
+        if len(topo) == len(order):
+            sched_order = topo
+
+    def is_exclusive_state(p):
+        if step_mode or p not in task_meta:
+            return False
+        st = task_meta[p]["shared_state"]
+        return bool(st) and st != ["none"]
+
+    groups = []
+    group_of = {}
+    for p in sched_order:
+        min_idx = 0
+        if has_task_deps:
+            for d_id in task_deps.get(p, []):
+                if d_id in group_of:
+                    min_idx = max(min_idx, group_of[d_id] + 1)
+        p_excl = is_exclusive_state(p)
+        placed = False
+        for idx in range(min_idx, len(groups)):
+            g = groups[idx]
+            if p_excl or any(is_exclusive_state(q) for q in g):
+                continue
+            if all(not (set(plans[p]) & set(plans[q])) for q in g):
+                g.append(p)
+                group_of[p] = idx
+                placed = True
+                break
+        if not placed:
+            group_of[p] = len(groups)
+            groups.append([p])
+
+    if args.json:
+        payload = {"plans": {p: plans[p] for p in order},
+                   "shared_files": shared, "overlaps": overlaps,
+                   "concurrency_groups": groups,
+                   "caveat": "groups model file overlap only; shared external state "
+                             "(test DB, ports, containers) is not modeled"}
+        if args.strict:
+            payload["shared_declared"] = shared_declared
+            payload["undeclared"] = undeclared
+            payload["underspecified"] = underspecified
+        if has_task_deps or has_task_shared:
+            payload["task_dependencies"] = {p: task_deps[p] for p in order}
+            payload["task_shared_state"] = {p: task_meta[p]["shared_state"] for p in order}
+            if any(task_dag_errors.values()):
+                payload["task_dag_errors"] = task_dag_errors
+        if step_mode:
+            payload["steps"] = {p: dict(steps[p], files=plans[p]) for p in order}
+            payload["waves"] = waves
+            payload["dag_errors"] = dag_errors
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 3 if (args.strict and strict_fail) else 0
+
+    print("plan   files  touches")
+    print("-----  -----  -------")
+    for p in order:
+        print("%-5s  %5d  %s" % (("ST-" + p) if step_mode else p, len(plans[p]),
+                                 ", ".join(plans[p][:3]) + (" …" if len(plans[p]) > 3 else "")))
+        if not plans[p]:
+            print("       (no 'Files to Create / Modify' rows parsed — plan may be underspecified)")
+
+    print()
+    if not overlaps:
+        print("No file overlap between plans — every plan can be implemented and reviewed independently.")
+    else:
+        print("File overlap (these plans CANNOT run concurrently; keep them in authored order):")
+        for o in overlaps:
+            print("  %s <-> %s: %s" % (name(o["a"]), name(o["b"]), ", ".join(o["files"])))
+
+    hot = {f: ps for f, ps in shared.items() if len(ps) >= 3}
+    if hot:
+        print()
+        print("PULL-FORWARD RISK — a file owned by 3+ plans is where an earlier implementer gets forced")
+        print("to implement a later plan's behaviour (leaving that plan with nothing to do):")
+        for f, ps in sorted(hot.items(), key=lambda kv: -len(kv[1])):
+            print("  %s — plans %s" % (f, ", ".join(ps)))
+        print("  Sequence these adjacently, and tell each implementer which later plans share the file.")
+
+    print()
+    print("Concurrency groups (run groups in order; plans within a group are file-disjoint):")
+    for i, g in enumerate(groups, 1):
+        par = " (can run in parallel)" if len(g) > 1 else ""
+        print("  group %d: %s%s" % (i, ", ".join(name(p) for p in g), par))
+
+    if any(len(g) > 1 for g in groups):
+        print()
+        print("NOTE: groups model FILE overlap only. Plans sharing external mutable state — one testing")
+        print("      database (RefreshDatabase!), fixed dev-server ports, docker containers — will corrupt")
+        print("      each other run concurrently even when file-disjoint. Parallelise only when each")
+        print("      worker's external state is isolated; when unsure, run sequentially.")
+
+    if not step_mode and any(task_dag_errors.values()):
+        print()
+        print("Task dependency errors:")
+        for p in task_dag_errors["self_dependency"]:
+            print("  SELF DEPENDENCY: %s depends on itself" % name(p))
+        for p, q in task_dag_errors["unknown_dependency"]:
+            print("  UNKNOWN DEPENDENCY: %s depends on %s, which does not exist" % (name(p), q))
+        for p, tok in task_dag_errors["unparsed_dependency"]:
+            print("  UNPARSED DEPENDENCY: %s has '%s' in Depends on" % (name(p), tok))
+        for p, st in task_dag_errors["invalid_shared_state"]:
+            print("  INVALID SHARED STATE: %s has invalid Shared state %r" % (name(p), st))
+        if task_dag_errors["cycle"]:
+            print("  CYCLE: %s" % " -> ".join(name(p) for p in task_dag_errors["cycle"]))
+
+    if step_mode:
+        print()
+        print("Waves (hard dependencies only; steps in one wave do not depend on each other):")
+        for i, w in enumerate(waves, 1):
+            print("  wave %d: %s" % (i, ", ".join(name(p) for p in w)))
+        soft = [(p, dep["id"]) for p in order for dep in steps[p]["deps"] if dep["kind"] == "contract-only"]
+        for p, q in soft:
+            print("  note: %s builds against the contract of %s (contract-only edge, not ordering)"
+                  % (name(p), name(q)))
+        for p in dag_errors["no_repo"]:
+            print("  NO REPO: %s has no **Repo:** line — a step must touch exactly one repo" % name(p))
+        for p, r in dag_errors["unknown_repo"]:
+            print("  UNKNOWN REPO: %s names repo '%s', which is not in the working set" % (name(p), r))
+        for p, q in dag_errors["unknown_dependency"]:
+            print("  UNKNOWN DEPENDENCY: %s depends on ST-%s, which does not exist" % (name(p), q))
+        for p, tok in dag_errors["unparsed_dependency"]:
+            print("  UNPARSED DEPENDENCY: %s — %r is not `ST-N` or `ST-N (contract-only)`" % (name(p), tok))
+        if dag_errors["cycle"]:
+            print("  CYCLE: %s (each arrow = depends on)" % " -> ".join(name(p) for p in dag_errors["cycle"]))
+
+    if args.strict:
+        print()
+        print("STRICT — file-overlap declaration check ('Not in this task/plan' field):")
+        if not shared:
+            print("  No shared files — nothing to declare.")
+        else:
+            for f in sorted(shared):
+                ps = shared[f]
+                if f in undeclared:
+                    omitted = undeclared[f]
+                    print("  UNDECLARED  %s — shared by %s; not named in: %s"
+                          % (f, ", ".join(name(p) for p in ps),
+                             ", ".join(name(p) for p in omitted)))
+                else:
+                    print("  DECLARED    %s — shared by %s; named on every side"
+                          % (f, ", ".join(name(p) for p in ps)))
+        if underspecified:
+            print()
+            print("  UNDERSPECIFIED — %s: no 'Files to Create / Modify' rows parsed (declarations "
+                  "cannot be verified)" % ", ".join(name(p) for p in underspecified))
+        print()
+        if strict_fail:
+            has_dag_err = any(dag_errors.values()) or any(task_dag_errors.values())
+            print("STRICT RESULT: FAIL — %d undeclared overlap(s), %d underspecified plan(s)%s (exit 3)"
+                  % (len(undeclared), len(underspecified),
+                     ", DAG errors" if has_dag_err else ""))
+        else:
+            print("STRICT RESULT: OK — every shared file is declared on all sides, no underspecified "
+                  "plans (exit 0)")
+
+    return 3 if (args.strict and strict_fail) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Consumer (e.g. `| grep -q`) closed the pipe after matching — it got what it needed.
+        # Point stdout at devnull so the interpreter's exit flush doesn't raise again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""
+comment-ratio — flag comment bloat in a diff, against the code's own baseline.
+
+Why: in PROJ-316, 35-40% of the added app/ lines were comments (ALL-CAPS docblock headings,
+reasoning paragraphs). They doubled the diff that every reviewer and the human read, and matched
+nothing in the surrounding code. A prose rule alone does not hold, so this gives the reviewers a
+number to point at.
+
+It compares, per file, the comment share of the ADDED lines with the comment share of the code that
+was already there (an existing file: its untouched lines; a new file: the files of the same type in
+its directory). It also lists ALL-CAPS comment headings. It is a signal for reviewer C, not a gate.
+
+Usage:
+  comment-ratio --repo . --since history/implement/ST-3/marker_backend.json   # one step
+  comment-ratio --repo . --base origin/UAT                                     # whole feature
+  comment-ratio --diff round-02/diff.md --repo .                               # an existing diff file
+
+Options: --factor F (warn when added share > F x baseline, default 1.5) · --min-lines N (ignore
+files with fewer added code+comment lines, default 15) · --strict (exit 1 when anything is flagged).
+
+Output: one `comment-ratio:` line per flagged file, one per ALL-CAPS heading (at most 10), and a
+summary line. Exit: 0 (also when flagged, unless --strict) · 1 flagged with --strict · 2 usage.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+SLASH = {".php", ".js", ".jsx", ".ts", ".tsx", ".vue", ".java", ".go", ".kt", ".swift", ".c", ".cc",
+         ".cpp", ".h", ".cs", ".scss", ".less", ".css", ".rs"}
+HASH = {".php", ".py", ".rb", ".sh", ".yml", ".yaml", ".toml"}
+NO_SLASH_LINE = {".css"}            # `//` is not a CSS comment
+CODE_EXT = SLASH | HASH | {".blade.php"}
+
+
+def ext_of(path):
+    return ".blade.php" if path.endswith(".blade.php") else os.path.splitext(path)[1].lower()
+
+
+class Classifier:
+    """Classifies lines of ONE file as comment / code / blank, tracking /* */ and {{-- --}} blocks."""
+
+    def __init__(self, path):
+        self.ext = ext_of(path)
+        self.block = None           # the closing token while inside a block comment
+
+    def kind(self, line):
+        s = line.strip()
+        if not s:
+            return "blank"
+        if self.block:
+            if self.block in s:
+                self.block = None
+            return "comment"
+        e = self.ext
+        if e == ".blade.php":
+            for start, end in (("{{--", "--}}"), ("<!--", "-->")):
+                if s.startswith(start):
+                    if end not in s[len(start):]:
+                        self.block = end
+                    return "comment"
+            return "code"
+        if e in SLASH or e in HASH:
+            if e in SLASH and s.startswith("/*"):
+                if "*/" not in s[2:]:
+                    self.block = "*/"
+                return "comment"
+            if e in SLASH and (s.startswith("*") and not s.startswith("*/") or s == "*/"):
+                return "comment"
+            if e in SLASH and e not in NO_SLASH_LINE and s.startswith("//"):
+                return "comment"
+            if e in HASH and s.startswith("#") and not s.startswith("#["):   # PHP 8 attributes are code
+                return "comment"
+        return "code"
+
+
+def comment_text(line):
+    return re.sub(r"^\s*(/\*\*?|\*/?|//+|#+|\{\{--|<!--)\s*", "", line).rstrip("*/ -}>").strip()
+
+
+def is_caps_heading(text):
+    letters = [c for c in text if c.isalpha()]
+    words = re.findall(r"[A-Za-z]{2,}", text)
+    return len(letters) >= 12 and len(words) >= 3 and sum(c.isupper() for c in letters) >= 0.8 * len(letters)
+
+
+def share(lines, path):
+    c = Classifier(path)
+    com = code = 0
+    for ln in lines:
+        k = c.kind(ln)
+        com += k == "comment"
+        code += k == "code"
+    return com, code
+
+
+def read_lines(path):
+    try:
+        with open(path, errors="replace") as fh:
+            return fh.read().splitlines()
+    except OSError:
+        return []
+
+
+def parse_diff(text):
+    """{path: {"added": [lines], "new": bool}} from a unified diff (plan-diff or git diff)."""
+    files, cur = {}, None
+    for ln in text.splitlines():
+        if ln.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.*?) b/(.*)$", ln)
+            cur = m.group(2) if m else None
+            if cur:
+                files[cur] = {"added": [], "new": False}
+        elif cur and ln.startswith("new file mode"):
+            files[cur]["new"] = True
+        elif cur and ln.startswith("--- /dev/null"):
+            files[cur]["new"] = True
+        elif cur and ln.startswith("+") and not ln.startswith("+++"):
+            files[cur]["added"].append(ln[1:])
+        elif cur and ln.startswith("+++ /dev/null"):
+            files[cur]["deleted"] = True
+    return files
+
+
+def dir_baseline(repo, path, exclude):
+    """Comment share of up to 20 sibling files of the same type, not part of the diff."""
+    d = os.path.join(repo, os.path.dirname(path))
+    e = ext_of(path)
+    com = code = 0
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return None
+    n = 0
+    for name in names:
+        rel = os.path.normpath(os.path.join(os.path.dirname(path), name))
+        full = os.path.join(d, name)
+        if rel in exclude or not os.path.isfile(full) or ext_of(name) != e:
+            continue
+        c, k = share(read_lines(full), name)
+        com, code, n = com + c, code + k, n + 1
+        if n >= 20:
+            break
+    return (com, code) if com + code else None
+
+
+def pct(c, k):
+    return 100.0 * c / (c + k) if c + k else 0.0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="flag comment bloat in a diff")
+    ap.add_argument("--repo", default=".")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--since", help="a plan-diff marker (one step)")
+    g.add_argument("--base", help="a git ref (cumulative)")
+    g.add_argument("--diff", help="an existing unified-diff file")
+    ap.add_argument("--factor", type=float, default=1.5)
+    ap.add_argument("--min-lines", type=int, default=15)
+    ap.add_argument("--strict", action="store_true")
+    a = ap.parse_args()
+
+    if a.diff:
+        try:
+            text = open(a.diff, errors="replace").read()
+        except OSError as exc:
+            sys.stderr.write("comment-ratio: %s\n" % exc)
+            return 2
+    else:
+        pd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan-diff")
+        args = [pd, "--repo", a.repo] + (["--since", a.since] if a.since else ["--base", a.base])
+        p = subprocess.run(args, capture_output=True, text=True, errors="replace")
+        if p.returncode != 0:
+            sys.stderr.write("comment-ratio: plan-diff failed: %s\n" % p.stderr.strip())
+            return 2
+        text = p.stdout
+
+    files = parse_diff(text)
+    exclude = set(files)
+    flagged, caps = [], []
+    tot_c = tot_k = 0
+    for path, info in sorted(files.items()):
+        if info.get("deleted") or ext_of(path) not in CODE_EXT:
+            continue
+        ac, ak = share(info["added"], path)
+        tot_c, tot_k = tot_c + ac, tot_k + ak
+        cl = Classifier(path)
+        for ln in info["added"]:
+            if cl.kind(ln) == "comment" and is_caps_heading(comment_text(ln)):
+                caps.append((path, comment_text(ln)[:70]))
+        if ac + ak < a.min_lines:
+            continue
+        if info["new"]:
+            base = dir_baseline(a.repo, path, exclude)
+            where = "dir"
+        else:
+            fc, fk = share(read_lines(os.path.join(a.repo, path)), path)
+            base = (max(fc - ac, 0), max(fk - ak, 0))
+            where = "file"
+            if sum(base) < 20:                       # too little old code to compare with
+                base, where = dir_baseline(a.repo, path, exclude), "dir"
+        b = pct(*base) if base else 15.0
+        if not base:
+            where = "default"
+        added = pct(ac, ak)
+        if added > max(b, 5.0) * a.factor and ac >= 5:
+            flagged.append("comment-ratio: %s — added %d lines, %d comment (%.0f%%) vs %s baseline %.0f%% (%.1fx)"
+                           % (path, ac + ak, ac, added, where, b, added / max(b, 1.0)))
+    for line in flagged:
+        print(line)
+    for path, text in caps[:10]:
+        print('comment-ratio: ALL-CAPS heading %s — "%s"' % (path, text))
+    if len(caps) > 10:
+        print("comment-ratio: … %d more ALL-CAPS headings" % (len(caps) - 10))
+    print("comment-ratio: total added code+comment %d, comment %d (%.0f%%) · %d file(s) over %.1fx baseline · %d ALL-CAPS heading(s)"
+          % (tot_c + tot_k, tot_c, pct(tot_c, tot_k), len(flagged), a.factor, len(caps)))
+    return 1 if a.strict and (flagged or caps) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

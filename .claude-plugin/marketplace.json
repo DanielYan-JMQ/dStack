@@ -1,0 +1,13 @@
+{
+  "name": "eureka-stack",
+  "owner": {
+    "name": "daniel.yan"
+  },
+  "plugins": [
+    {
+      "name": "eureka",
+      "source": "./",
+      "description": "Agora SDLC skill suites (fix, sdd, prd) with an outside reviewer."
+    }
+  ]
+}

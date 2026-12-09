@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""eureka-setup: wire this repo into Claude Code on a device. Safe to run again.
+
+Steps:
+  env    create .env from .env.example when it is missing; list values still unset
+  record create the record folder layout when EUREKA_RECORD_ROOT is set (modules/record)
+  hooks  for each entry in hooks/manifest.json: symlink hooks/<file> into ~/.claude/hooks/,
+         and register it for its events in every Claude profile's settings.json
+         (~/.claude, and ~/.claude-personal when it has its own settings.json)
+
+Usage:
+    eureka-setup [--dry-run]    run every step
+    eureka-setup status         show what is in place, change nothing
+
+A file a link replaces, and every settings.json before its first edit, is copied to
+~/.claude/backups/eureka-setup-<time>/.
+
+Exit: 0 ok · 1 something still needs you (an unset .env value, a missing hook file) · 2 usage
+Env: EUREKA_SETUP_HOME overrides the home directory (for tests).
+"""
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+HOME = os.environ.get("EUREKA_SETUP_HOME") or os.path.expanduser("~")
+STAMP = time.strftime("%Y%m%d-%H%M%S")
+
+
+class Run:
+    def __init__(self, dry):
+        self.dry, self.rc, self.backup = dry, 0, None
+
+    def act(self, msg):
+        print(("  would " if self.dry else "  ") + msg)
+
+    def need(self, msg):
+        print("  NEEDS YOU: " + msg)
+        self.rc = 1
+
+    def save(self, path):
+        if self.dry:
+            return
+        if self.backup is None:
+            self.backup = os.path.join(HOME, ".claude", "backups", "eureka-setup-" + STAMP)
+            os.makedirs(self.backup, exist_ok=True)
+        name = os.path.relpath(path, HOME).replace("/", "__")
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.copytree(path, os.path.join(self.backup, name), symlinks=True)
+        else:
+            shutil.copy2(path, os.path.join(self.backup, name), follow_symlinks=False)
+
+
+def env_values(path):
+    out = {}
+    if os.path.exists(path):
+        for line in open(path):
+            m = re.match(r"\s*([A-Z0-9_]+)=(.*)$", line)
+            if m:
+                out[m.group(1)] = m.group(2).strip().strip("\"'")
+    return out
+
+
+def unset(value):
+    return not value or "<" in value
+
+
+def step_env(run, check_only):
+    print("env")
+    env, example = os.path.join(ROOT, ".env"), os.path.join(ROOT, ".env.example")
+    if not os.path.exists(env):
+        if check_only:
+            run.need(".env is missing (eureka-setup creates it from .env.example)")
+            return
+        run.act("create .env from .env.example")
+        if not run.dry:
+            shutil.copy2(example, env)
+            os.chmod(env, 0o600)
+    examples = env_values(example)
+    values = env_values(env if os.path.exists(env) else example)
+    for key in sorted(examples):
+        if key == "EUREKA_RECORD_ROOT":
+            continue                     # step_record owns it, with a default
+        val = values.get(key)
+        if not examples[key] and not val:
+            print("  ok: %s (optional, using default)" % key)
+        elif unset(val):
+            run.need("%s is not set in %s" % (key, os.path.relpath(env, HOME) if env.startswith(HOME) else env))
+        else:
+            print("  ok: %s is set" % key)
+
+
+def step_record(run, check_only):
+    print("record")
+    root = env_values(os.path.join(ROOT, ".env")).get("EUREKA_RECORD_ROOT")
+    root = os.environ.get("EUREKA_RECORD_ROOT") or root
+    script = os.path.join(ROOT, "modules", "record", "record.py")
+    if unset(root):                      # an older .env: use the default folder
+        default = os.path.join(HOME, "EurekaLib")
+        if check_only:
+            run.need("EUREKA_RECORD_ROOT is not set (eureka-setup sets it to ~/EurekaLib)")
+            return
+        run.act("set EUREKA_RECORD_ROOT=%s in .env and create the folder" % default.replace(HOME, "~"))
+        if not run.dry:
+            import subprocess
+            env = dict(os.environ, EUREKA_RECORD_ENV_FILE=os.path.join(ROOT, ".env"))
+            env.pop("EUREKA_RECORD_ROOT", None)
+            done = subprocess.run([sys.executable, script, "init", "--root", default],
+                                  env=env, capture_output=True, text=True)
+            if done.returncode != 0:
+                run.need("record init failed: %s" % done.stderr.strip())
+        return
+    root = re.sub(r"^~(?=/|$)", HOME, root)
+    missing = [d for d in ("events", "sessions", "evidence", "archive", ".state")
+               if not os.path.isdir(os.path.join(root, d))]
+    if not missing:
+        print("  ok: record folder %s" % root.replace(HOME, "~"))
+    elif check_only:
+        run.need("the record folder %s lacks %s (eureka-setup creates them)" % (root, ", ".join(missing)))
+    else:
+        run.act("create the record folder layout in %s" % root.replace(HOME, "~"))
+        if not run.dry:
+            import subprocess
+            env = dict(os.environ, EUREKA_RECORD_ROOT=root)
+            done = subprocess.run([sys.executable, script, "init"],
+                                  env=env, capture_output=True, text=True)
+            if done.returncode != 0:
+                run.need("record init failed: %s" % done.stderr.strip())
+
+
+def profiles():
+    out = [os.path.join(HOME, ".claude", "settings.json")]
+    personal = os.path.join(HOME, ".claude-personal", "settings.json")
+    if os.path.exists(personal) and os.path.realpath(personal) != os.path.realpath(out[0]):
+        out.append(personal)
+    return out
+
+
+def hook_command(link):
+    return "bash " + link
+
+
+def groups_for(settings, event, link):
+    """The hook groups on this event that run this hook file."""
+    name = os.path.basename(link)
+    return [g for g in settings.get("hooks", {}).get(event, [])
+            if any(h.get("type") == "command" and h.get("command", "").split("/")[-1] == name
+                   for h in g.get("hooks", []))]
+
+
+def same_matcher(a, b):
+    """None, "" and "*" all mean every tool."""
+    norm = lambda m: "*" if m in (None, "") else m
+    return norm(a) == norm(b)
+
+
+def registered(settings, event, link, matcher=None):
+    """True when the hook runs on this event exactly once, with the manifest's matcher (none = all)."""
+    name = os.path.basename(link)
+    hits = [g for g in groups_for(settings, event, link)
+            for h in g.get("hooks", []) if h.get("command", "").split("/")[-1] == name]
+    return len(hits) == 1 and same_matcher(hits[0].get("matcher"), matcher)
+
+
+def step_hooks(run, check_only):
+    print("hooks")
+    manifest = json.load(open(os.path.join(ROOT, "hooks", "manifest.json")))
+    hooks_dir = os.path.join(HOME, ".claude", "hooks")
+    settings_files = profiles()
+    loaded = {p: (json.load(open(p)) if os.path.exists(p) else {}) for p in settings_files}
+    changed = set()
+    for entry in manifest.get("hooks", []):
+        src = os.path.join(ROOT, "hooks", entry["file"])
+        link = os.path.join(hooks_dir, entry["file"])
+        if not os.path.exists(src):
+            run.need("hooks/%s is listed in the manifest but missing" % entry["file"])
+            continue
+        if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(src):
+            print("  ok: %s links to the repo" % entry["file"])
+        elif check_only:
+            run.need("%s is not linked to the repo" % link.replace(HOME, "~"))
+        else:
+            if os.path.lexists(link):
+                run.save(link)
+                run.act("replace %s with a link (old file backed up)" % link.replace(HOME, "~"))
+                if not run.dry:
+                    os.remove(link)
+            else:
+                run.act("link %s" % link.replace(HOME, "~"))
+            if not run.dry:
+                os.makedirs(hooks_dir, exist_ok=True)
+                os.symlink(src, link)
+        for path in settings_files:
+            settings = loaded[path]
+            for event in entry["events"]:
+                matcher = entry.get("matcher")
+                if registered(settings, event, link, matcher):
+                    print("  ok: %s on %s in %s" % (entry["file"], event, path.replace(HOME, "~")))
+                elif check_only:
+                    run.need("%s is not registered on %s (matcher %s) in %s"
+                             % (entry["file"], event, matcher or "none", path.replace(HOME, "~")))
+                else:
+                    # A wrong matcher runs the hook in the wrong cases, and a duplicate runs it twice:
+                    # remove every registration of this hook, then add one. Other hooks stay.
+                    stale = groups_for(settings, event, link)
+                    name = os.path.basename(link)
+                    for g in stale:
+                        g["hooks"] = [h for h in g["hooks"] if h.get("command", "").split("/")[-1] != name]
+                    hooks = settings.setdefault("hooks", {})
+                    hooks[event] = [g for g in hooks.get(event, []) if g.get("hooks")]
+                    run.act("%s %s on %s in %s" % ("re-register" if stale else "register", entry["file"],
+                                                   event, path.replace(HOME, "~")))
+                    group = {"hooks": [{"type": "command", "command": hook_command(link)}]}
+                    if entry.get("matcher"):
+                        group = {"matcher": entry["matcher"], **group}
+                    settings.setdefault("hooks", {}).setdefault(event, []).append(group)
+                    changed.add(path)
+    for path in sorted(changed):
+        if run.dry:
+            continue
+        if os.path.exists(path):
+            run.save(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(loaded[path], fh, indent=2)
+            fh.write("\n")
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    check_only = bool(argv) and argv[0] == "status"
+    if argv and not check_only and argv != ["--dry-run"]:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    run = Run(dry="--dry-run" in argv)
+    step_env(run, check_only)
+    step_record(run, check_only)
+    step_hooks(run, check_only)
+    if run.backup:
+        print("backups: %s" % run.backup.replace(HOME, "~"))
+    return run.rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

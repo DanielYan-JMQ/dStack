@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""review-prep: prepare one review round for review-round, in one call.
+
+Checks the inputs, picks the reviewers and their letters, makes the round folder, copies the
+context redacted, snapshots the target, fills one prompt per reviewer from its lens, and prints
+the review-run command to start the round.
+
+Exit 0: ready (JSON on stdout). Exit 2: needs input (one line per problem on stdout).
+Exit 3: the round already ran. Exit 1: a helper failed.
+"""
+import argparse, json, os, re, shlex, shutil, subprocess, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin")
+LENSES = os.path.join(ROOT, "modules", "review", "lenses")
+LENS_NAMES = ("standard", "focus", "security", "design", "code", "builder")
+LETTERS = "BCD"
+MUST_VERDICT = {"P0", "P1", "blocker", "question"}   # ledger's TRACKED: the reviewer must verdict these
+
+
+def die(code, lines):
+    print("\n".join(lines) if isinstance(lines, list) else lines)
+    sys.exit(code)
+
+
+def run(cmd, **kw):
+    p = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if p.returncode != 0:
+        die(1, "failed: %s\n%s" % (shlex.join(cmd), (p.stderr or p.stdout).strip()[-800:]))
+    return p.stdout
+
+
+def text_or_file(v):
+    if v and v.startswith("@"):
+        return open(v[1:], encoding="utf-8").read().strip() or "none"
+    return v or "none"
+
+
+def reviewers_config():
+    p = os.environ.get("EUREKA_REVIEWERS") or os.environ.get("EUREKA_DOC_REVIEWERS") \
+        or os.path.join(ROOT, "modules", "review", "reviewers.json")
+    return json.load(open(p, encoding="utf-8"))
+
+
+def env_file_value(path, name):
+    if not os.path.isfile(path):
+        return None
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if line.startswith(name + "="):
+            v = re.sub(r"\s+#.*$", "", line.split("=", 1)[1]).strip().strip('"').strip("'")
+            if v and "<" not in v:
+                return v
+    return None
+
+
+def default_reviewers(cfg, project_dir=None):
+    """EUREKA_REVIEWERS_DEFAULT from the environment, else the project's .env (the git root of
+    project_dir or the current folder), else the eureka-stack .env, else reviewers.json."""
+    name = "EUREKA_REVIEWERS_DEFAULT"
+    if os.environ.get(name):
+        return [n.strip() for n in os.environ[name].split(",") if n.strip()], "environment"
+    start = project_dir or os.getcwd()
+    p = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    places = []
+    if p.returncode == 0:
+        places.append((os.path.join(p.stdout.strip(), ".env"), "project .env"))
+    places.append((os.path.join(ROOT, ".env"), "eureka-stack .env"))
+    for path, label in places:
+        v = env_file_value(path, name)
+        if v:
+            return [n.strip() for n in v.split(",") if n.strip()], "%s (%s)" % (label, path)
+    return list(cfg.get("default_pair", ["opus", "fable"])), "reviewers.json"
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    a.add_argument("--stage-dir", required=True)
+    a.add_argument("--round", type=int)
+    a.add_argument("--target", action="append", default=[], help="doc:<file> | diff:<label>=<base>..<head> | plan:<folder>")
+    a.add_argument("--lens", default="standard", help="one lens, or name=lens,name=lens per reviewer")
+    a.add_argument("--reviewers", help="comma list of 1-3 reviewer names")
+    a.add_argument("--purpose")
+    a.add_argument("--standard", action="append", default=[])
+    a.add_argument("--context", action="append", default=[])
+    a.add_argument("--ctx-dir")
+    a.add_argument("--repo", action="append", default=[], help="label=path or label=path@rev")
+    a.add_argument("--decisions")
+    a.add_argument("--already-checked")
+    a.add_argument("--languages", default="en")
+    a.add_argument("--timeout", type=int, default=1500)
+    a.add_argument("--next-step", default="plan")
+    a.add_argument("--max", type=int, default=8)
+    a.add_argument("--author-preset")
+    a.add_argument("--all-reviewers", action="store_true", help="round 2+: run every reviewer, also those with nothing open")
+    a.add_argument("--show-defaults", action="store_true", help="print the default reviewers and where they come from, then exit")
+    if "--show-defaults" in sys.argv:
+        names, source = default_reviewers(reviewers_config())
+        print(json.dumps({"default_reviewers": names, "source": source}))
+        return
+    o = a.parse_args()
+
+    problems = []
+    S = os.path.abspath(o.stage_dir)
+    cfg = reviewers_config()
+    known = cfg.get("reviewers", {})
+
+    # lens per reviewer
+    lens_map, one_lens = {}, None
+    if "=" in o.lens.split(":", 1)[0]:
+        for part in o.lens.split(","):
+            n, _, l = part.partition("=")
+            lens_map[n.strip()] = l.strip()
+    else:
+        one_lens = o.lens
+    kinds = set((one_lens and [one_lens]) or lens_map.values())
+    for l in kinds:
+        base = l.split(":", 1)[0]
+        if base == "break":
+            problems.append("lens break is not built")
+        elif base not in LENS_NAMES:
+            problems.append("lens %s is unknown (%s)" % (l, ", ".join(LENS_NAMES)))
+        elif base == "focus" and not l.partition(":")[2].strip():
+            problems.append("lens focus needs a question: focus:<question>")
+    builder = any(l == "builder" for l in kinds)
+    if builder and len(kinds) > 1:
+        problems.append("lens builder cannot be mixed with other lenses")
+
+    # reviewers
+    first_repo = None
+    if o.repo:
+        first_repo = os.path.expanduser(o.repo[0].partition("=")[2].rsplit("@", 1)[0]) or None
+    if o.reviewers:
+        names = [n.strip() for n in o.reviewers.split(",") if n.strip()]
+    elif lens_map:
+        names = list(lens_map)
+    else:
+        base = one_lens.split(":", 1)[0]
+        names = cfg.get("lens_defaults", {}).get(base) or default_reviewers(cfg, first_repo)[0]
+    if builder and o.author_preset:
+        names = ["codex" if known.get(n, {}).get("preset", n) == o.author_preset else n for n in names]
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        problems.append("reviewers: unknown %s (known: %s; check EUREKA_REVIEWERS_DEFAULT)" % (", ".join(unknown), ", ".join(sorted(known))))
+    if not 1 <= len(names) <= 3:
+        problems.append("reviewers: give 1 to 3, got %d" % len(names))
+    if len(set(names)) != len(names):
+        problems.append("reviewers: a name is given twice")
+    if lens_map and set(lens_map) != set(names):
+        problems.append("lens: name a lens for each reviewer (%s)" % ", ".join(names))
+
+    # targets
+    if not o.target:
+        problems.append("target: at least one doc:, diff: or plan:")
+    repos = {}
+    for r in o.repo:
+        lab, _, path = r.partition("=")
+        p, _, rev = path.partition("@")
+        if not os.path.isdir(p):
+            problems.append("repo %s: %s is not a folder" % (lab, p))
+        repos[lab] = (os.path.abspath(p), rev)
+    for t in o.target:
+        kind, _, ref = t.partition(":")
+        if kind == "doc" and not os.path.isfile(ref):
+            problems.append("target %s: no such file" % t)
+        elif kind == "plan" and not os.path.isdir(ref):
+            problems.append("target %s: no such folder" % t)
+        elif kind == "diff":
+            lab, _, rng = ref.partition("=")
+            if lab not in repos or ".." not in rng:
+                problems.append("target %s: needs diff:<label>=<base>..<head> and --repo %s=<path>" % (t, lab))
+        elif kind not in ("doc", "plan", "diff"):
+            problems.append("target %s: kind must be doc, diff or plan" % t)
+    if not o.purpose:
+        problems.append("purpose: one line, who reads the target and what for")
+    if "standard" in kinds and not o.standard:
+        problems.append("standard: the lens standard needs at least one --standard file")
+    for f in o.standard + o.context:
+        if not os.path.isfile(f):
+            problems.append("file %s does not exist" % f)
+    if problems:
+        die(2, ["needs input: " + p for p in problems])
+
+    # letters: keep each reviewer's letter across rounds
+    os.makedirs(S, exist_ok=True)
+    lp = os.path.join(S, "letters.json")
+    letters = json.load(open(lp)) if os.path.exists(lp) else {}
+    by_name = {v: k for k, v in letters.items()}
+    use = {}
+    for n in names:
+        L = by_name.get(n) or next((x for x in LETTERS if x not in letters and x not in use), None)
+        if not L:
+            die(2, "needs input: no free reviewer letter (B, C, D are taken)")
+        use[L] = n
+        letters.setdefault(L, n)
+    json.dump(letters, open(lp, "w"), indent=1)
+
+    # round folder
+    if builder:
+        n = o.round or next(k for k in range(1, 1000) if not os.path.exists(os.path.join(S, "gaps-%d" % k)))
+        R = os.path.join(S, "gaps-%d" % n)
+    else:
+        n = o.round or 1
+        R = os.path.join(S, "round-%02d" % n)
+    if os.path.exists(os.path.join(R, "status.json")):
+        die(3, "round %s already ran: %s" % (n, R))
+
+    # round 2+: a reviewer runs again only with something left to check. Skip one whose last review
+    # was ok and that has no open finding it must verdict (P0, P1, blocker, question). Round 2+ checks
+    # the delta, so the reviewers who raised the open findings are the ones who check the fixes.
+    skipped = {}
+    lj = os.path.join(S, "ledger.json")
+    if not builder and n > 1 and not o.all_reviewers and os.path.exists(lj):
+        F = json.load(open(lj, encoding="utf-8")).get("findings", {})
+        prev = os.path.join(S, "round-%02d" % (n - 1), "status.json")
+        prev_ok = {}
+        if os.path.exists(prev):
+            prev_ok = {e["letter"]: e["status"] == "ok" for e in json.load(open(prev, encoding="utf-8"))["reviewers"]}
+        for L in list(use):
+            has_open = any(f.get("reviewer") == L and f.get("status") == "open"
+                           and f.get("severity") in MUST_VERDICT for f in F.values())
+            if prev_ok.get(L) and not has_open:
+                skipped[L] = use.pop(L)
+        if not use:
+            die(2, "needs input: no reviewer has an open finding to check, so the gate should pass "
+                   "(add --all-reviewers to review again)")
+    ctx = os.path.abspath(o.ctx_dir) if o.ctx_dir else os.path.join(S, "ctx")
+    for d in (R, os.path.join(R, "target"), os.path.join(R, "read"), ctx):
+        os.makedirs(d, exist_ok=True)
+
+    # context, redacted
+    redacted = 0
+    for f in o.context:
+        out = json.loads(run([os.path.join(BIN, "doc-store"), "redact", "--input", f,
+                              "--output", os.path.join(ctx, os.path.basename(f))]))
+        redacted += int(out.get("redacted", 0))
+
+    # target snapshot
+    tdir, tpaths, tlines, inline_appends, is_code = os.path.join(R, "target"), [], [], [], False
+    for t in o.target:
+        kind, _, ref = t.partition(":")
+        if kind == "doc":
+            dst = os.path.join(tdir, os.path.basename(ref))
+            shutil.copy2(ref, dst); tpaths.append(dst)
+            tlines.append("%s (copy of %s; resolve its relative paths from there)" % (dst, os.path.abspath(ref)))
+        elif kind == "plan":
+            dst = os.path.join(tdir, os.path.basename(os.path.normpath(ref)))
+            shutil.copytree(ref, dst, dirs_exist_ok=True); tpaths.append(dst)
+            tlines.append("%s (copy of %s)" % (dst, os.path.abspath(ref)))
+        else:
+            lab, _, rng = ref.partition("=")
+            d = run(["git", "-C", repos[lab][0], "diff", rng])
+            if not d.strip():
+                die(2, "needs input: target %s: the diff is empty" % t)
+            dst = os.path.join(tdir, lab + ".diff")
+            open(dst, "w", encoding="utf-8").write(d); tpaths.append(dst); is_code = True
+            tlines.append("%s (git diff %s in %s)" % (dst, rng, repos[lab][0]))
+            if len(d) <= 16000 and len(d.splitlines()) <= 250:
+                inline_appends.append(("Target diff (%s)" % lab, dst))
+
+    # what reviewers read besides the target
+    read = os.path.join(R, "read")
+    std = []
+    for f in o.standard:
+        os.makedirs(os.path.join(read, "standard"), exist_ok=True)
+        dst = os.path.join(read, "standard", os.path.basename(f)); shutil.copy2(f, dst); std.append(dst)
+        stxt = open(dst, encoding="utf-8", errors="replace").read()
+        if len(stxt) <= 12000 and len(stxt.splitlines()) <= 200:
+            inline_appends.append(("Reference (%s)" % os.path.basename(f), dst))
+    delta = changes = "none (round 1)"
+    if not builder and n > 1:
+        prev = os.path.join(S, "round-%02d" % (n - 1), "target")
+        delta = os.path.join(read, "delta.diff")
+        with open(delta, "w") as fh:
+            subprocess.run(["diff", "-ru", prev, tdir], stdout=fh)  # exit 1 = a difference
+        changes = "none (the author wrote no answers)"
+        if os.path.exists(os.path.join(R, "changes.md")):
+            changes = os.path.join(read, "changes.md")
+            shutil.copy2(os.path.join(R, "changes.md"), changes)
+
+    ctx_files = sorted(os.path.join(ctx, f) for f in os.listdir(ctx))
+    repo_line = "\n".join("%s: %s%s" % (k, p, "@" + rev if rev else "") for k, (p, rev) in repos.items()) or "none"
+    common = {
+        "ROUND": str(n), "TARGET": "\n".join(tlines), "PURPOSE": o.purpose, "LANGUAGES": o.languages,
+        "STANDARD": "\n".join(std) or "none", "CONTEXT": "\n".join(ctx_files) or "none", "REPOS": repo_line,
+        "DECISIONS": text_or_file(o.decisions), "ALREADY_CHECKED": text_or_file(o.already_checked),
+        "DELTA": delta, "CHANGES": changes,
+        "DOCS": ", ".join(tpaths), "REPO": next(iter(repos.values()))[0] if repos else "none",
+        "NEXT_STEP": o.next_step, "MAX": str(o.max),
+    }
+    files = {"SEVERITY": os.path.join(ROOT, "modules", "review", "severity.md"),
+             "PROOF_LEVELS": os.path.join(LENSES, "proof-code.md" if is_code else "proof-doc.md")}
+
+    lens_of = {}
+    for L, name in use.items():
+        lens = one_lens or lens_map[name]
+        base = lens.split(":", 1)[0]
+        lens_of[L] = lens
+        tmpl = os.path.join(R, "template_%s.md" % L)
+        with open(tmpl, "w", encoding="utf-8") as fh:
+            fh.write(open(os.path.join(LENSES, base + ".md"), encoding="utf-8").read())
+            if base != "builder":
+                fh.write("\n" + open(os.path.join(LENSES, "_findings.md"), encoding="utf-8").read())
+        vals = dict(common, LETTER=L, FOCUS=lens.partition(":")[2].strip(), NEXT_ID="%s-1" % L)
+        fvals = dict(files)
+        if base == "code":
+            fvals["PROOF_LEVELS"] = os.path.join(LENSES, "proof-code.md")
+        if base != "builder":
+            if n > 1 and os.path.exists(os.path.join(S, "ledger.json")):
+                pk = run([os.path.join(BIN, "ledger"), "--stage-dir", S, "packet", "--for", L, "--inline"])
+                pp = os.path.join(read, "packet_%s.md" % L)
+                open(pp, "w", encoding="utf-8").write(pk)
+                fvals["PACKET"] = pp
+                m = re.search(r"Next new id:\s*(\S+)", pk)
+                if m:
+                    vals["NEXT_ID"] = m.group(1)
+            else:
+                vals["PACKET"] = "none (round 1)"
+        slots = set(re.findall(r"\{([A-Z_]+)\}", open(tmpl, encoding="utf-8").read()))
+        cmd = [os.path.join(BIN, "brief"), "--template", tmpl, "--out", os.path.join(R, "brief_%s.md" % L)]
+        for k in sorted(slots):
+            if k in fvals:
+                cmd += ["--set-file", "%s=%s" % (k, fvals[k])]
+            elif k in vals:
+                cmd += ["--set", "%s=%s" % (k, vals[k])]
+        for label, apath in inline_appends:
+            cmd += ["--append", "%s=%s" % (label, apath)]
+        run(cmd)
+
+    rr = [os.path.join(BIN, "review-run"), "--round-dir", R]
+    for L, name in use.items():
+        rr += ["--reviewer", "%s=%s" % (L, name)]
+    rr += ["--tail", "gaps" if builder else "ledger"]
+    for d in [os.path.join(R, "target"), read, ctx] + [p for p, _ in repos.values()]:
+        rr += ["--add-dir", d]
+    if repos:
+        rr += ["--cwd", next(iter(repos.values()))[0]]
+    rr += ["--timeout", str(o.timeout)]
+    print(json.dumps({"round_dir": R, "round": n, "letters": use, "skipped": skipped, "lens": lens_of,
+                      "tail": "gaps" if builder else "ledger", "redacted": redacted,
+                      "review_run": shlex.join(rr)}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

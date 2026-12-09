@@ -1,0 +1,18 @@
+# run-interactive.exp <marker-file> <log-file> <timeout-seconds> <command...>
+# Runs an interactive Claude Code session in a pseudo-terminal, answers the one-time
+# "trust this folder" dialog, waits until <marker-file> exists, then exits the session.
+set marker [lindex $argv 0]; set logf [lindex $argv 1]; set limit [lindex $argv 2]
+set cmd [lrange $argv 3 end]
+log_file -noappend $logf
+set timeout 5
+spawn {*}$cmd
+set trusted 0; set start [clock seconds]
+while {[clock seconds] - $start < $limit} {
+  expect {
+    -re {trust} { if {!$trusted} { set trusted 1; sleep 1; send "\033\[B"; sleep 0.5; send "\r" }; exp_continue }
+    eof { send_log "\n<<EOF>>\n"; exit 0 }
+    timeout {}
+  }
+  if {[file exists $marker]} { sleep 1; send_log "\n<<MARKER>>\n"; send "/exit\r"; expect -timeout 20 eof; exit 0 }
+}
+send_log "\n<<TIMEOUT>>\n"; exit 3

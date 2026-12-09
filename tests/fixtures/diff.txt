@@ -1,0 +1,38 @@
+diff --git a/app/Http/Controllers/NoteExportController.php b/app/Http/Controllers/NoteExportController.php
+new file mode 100644
+index 0000000..1a2b3c4
+--- /dev/null
++++ b/app/Http/Controllers/NoteExportController.php
+@@ -0,0 +1,22 @@
++<?php
++
++namespace App\Http\Controllers;
++
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\DB;
++
++class NoteExportController extends Controller
++{
++    public function export(Request $request, $teamId)
++    {
++        $notes = DB::select("SELECT * FROM notes WHERE team_id = " . $teamId);
++
++        $csv = "id,body\n";
++        foreach ($notes as $note) {
++            $csv .= $note->id . "," . $note->body . "\n";
++        }
++
++        return response($csv, 200)
++            ->header('Content-Type', 'text/csv');
++    }
++}
+diff --git a/routes/api.php b/routes/api.php
+index 5d6e7f8..9a0b1c2 100644
+--- a/routes/api.php
++++ b/routes/api.php
+@@ -12,4 +12,6 @@ use App\Http\Controllers\NoteController;
+ Route::middleware('auth:api')->group(function () {
+     Route::get('/notes', [NoteController::class, 'index']);
+ });
++
++Route::get('/teams/{team}/notes/export', [NoteExportController::class, 'export']);

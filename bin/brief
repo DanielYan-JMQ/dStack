@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""
+brief — fill a subagent brief template, and refuse to emit one with a gap.
+
+A brief is the only thing a dispatched worker knows about its task. Freehand briefs drift: in
+PROJ-57 a standing requirement was in one implementer brief and silently missing from the next,
+and the same P1 came back. The earlier fix was a prose rule ("fill every slot, write `none` when
+empty"). This tool makes the rule mechanical.
+
+Template syntax: a slot is `{UPPER_SNAKE_CASE}` (letters, digits, underscore, starting with a
+letter). Anything else in braces — `{lower}`, JSON like `{"a": 1}` — is left untouched.
+
+Rules:
+  * every slot in the template must get a value (`--set` or `--set-file`);
+  * a value may not be empty or whitespace — write `none` when there is nothing to say;
+  * a `--set`/`--set-file` key that is not a slot in the template is an error (a typo would
+    otherwise leave the real slot unfilled AND hide the mistake).
+
+`--prepend "LABEL=PATH"` puts a file BEFORE the filled template, and `--append "LABEL=PATH"` after
+it, each as `## LABEL` followed by a `---` separator line. Neither is scanned for slots.
+
+Order for prompt caching: put everything that is the same every round (role rules, the standard,
+the project context) in --prepend, in a fixed order. Then the prompt prefix is byte-identical from
+round to round and the model's prompt cache can reuse it. The template (the variable part: round,
+packet, delta) comes last.
+
+Usage:
+  brief --template briefs/review_b.md --set ROUND=2 --set-file OPEN_FINDINGS=packet.md \
+        --append "Reviewer rules=prompts/review_b.md" --out history/refine/round-02/brief_review_b.md
+
+Exit: 0 ok · 2 usage / missing file · 3 unfilled slot, empty value, or unknown key.
+"""
+import argparse
+import os
+import re
+import sys
+
+SLOT_RE = re.compile(r"\{([A-Z][A-Z0-9_]*)\}")
+
+
+def split_kv(text, flag):
+    if "=" not in text:
+        sys.stderr.write("brief: %s expects KEY=VALUE, got %r\n" % (flag, text))
+        sys.exit(2)
+    k, v = text.split("=", 1)
+    return k.strip(), v
+
+
+def read(path, what):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError as exc:
+        sys.stderr.write("brief: cannot read %s %s (%s)\n" % (what, path, exc.strerror))
+        sys.exit(2)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Fill a brief template; fail on any gap.")
+    ap.add_argument("--template", required=True)
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    ap.add_argument("--set-file", action="append", default=[], metavar="KEY=PATH")
+    ap.add_argument("--prepend", action="append", default=[], metavar="LABEL=PATH")
+    ap.add_argument("--append", action="append", default=[], metavar="LABEL=PATH")
+    ap.add_argument("--out")
+    a = ap.parse_args()
+
+    tpl = read(a.template, "template")
+    slots = set(SLOT_RE.findall(tpl))
+
+    values = {}
+    for item in a.set:
+        k, v = split_kv(item, "--set")
+        values[k] = v
+    for item in a.set_file:
+        k, p = split_kv(item, "--set-file")
+        values[k] = read(p, "slot file for %s" % k).rstrip("\n")
+
+    problems = []
+    unknown = sorted(k for k in values if k not in slots)
+    for k in unknown:
+        problems.append("key %s is not a slot in the template (typo?)" % k)
+    for k in sorted(slots):
+        if k not in values:
+            problems.append("slot {%s} is not filled" % k)
+        elif not values[k].strip():
+            problems.append("slot {%s} is empty — write `none` if there is nothing to say" % k)
+    if problems:
+        for p in problems:
+            sys.stderr.write("brief: %s\n" % p)
+        return 3
+
+    out = SLOT_RE.sub(lambda m: values[m.group(1)], tpl).rstrip("\n") + "\n"
+
+    head = ""
+    for item in a.prepend:
+        label, path = split_kv(item, "--prepend")
+        body = read(path, "prepend file").rstrip("\n")
+        head += "## %s\n\n%s\n\n---\n\n" % (label, body)
+    out = head + out
+
+    for item in a.append:
+        label, path = split_kv(item, "--append")
+        body = read(path, "append file").rstrip("\n")
+        out += "\n---\n\n## %s\n\n%s\n" % (label, body)
+
+    if a.out:
+        d = os.path.dirname(os.path.abspath(a.out))
+        os.makedirs(d, exist_ok=True)
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(out)
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

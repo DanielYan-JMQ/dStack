@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""
+probe-run — run one probe command for a ledger question and save what it printed.
+
+A probe answers a question of kind `run` (docs/requirement-module-design.md): a config value at
+runtime, how many rows match, what an API returns today. A probe must be read-only and must print
+only the one value the question needs. The prove-probe skill judges that before it calls this
+script. This script adds a backstop: it refuses a command that matches its deny list (a write to a
+database, a file, git or the network; a test run; a command that prints secrets). The deny list is
+not a proof that a command is safe; it only catches the plain cases.
+
+It runs the command with `bash -c` in the repo folder, with a time limit, and writes
+<feature_dir>/outputs/probes/<Q-N>[-<suffix>].txt:
+
+  line 1   PROBE Q-N · exit <code> · <seconds>s · <repo label> @ <short sha> · <ISO time>
+  line 2   $ <the command, with secret-looking values masked>
+  then     stdout and stderr as they came, with secret-looking values masked; at most 200 lines,
+           each at most 2000 characters (cuts are marked)
+
+A file that exists is never overwritten: a second run for the same question needs a new --suffix.
+
+Usage:
+  probe-run --feature-dir D --qid Q-7 --repo backend=/path --cmd "<command>" [--timeout 60] [--suffix s]
+  probe-run --check --cmd "<command>"      only the deny-list check; runs nothing
+  probe-run --env --repo backend=/path     prints APP_ENV, DB_CONNECTION and the database hosts from
+                                           the repo's .env (DB_HOST, and only the host of DB_URL or
+                                           DATABASE_URL), then local, NOT LOCAL or UNKNOWN
+
+Exit: 0 the command ran (its own exit code is on line 1, and printed) · 2 usage, missing folder,
+the file exists · 3 refused by the deny list · 4 stopped at the time limit (partial output kept) or
+bash could not start.
+"""
+import argparse
+import datetime
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+GIT = r"\bgit(\s+-[Cc]\s+\S+|\s+--?[\w-]+(=\S+)?)*\s+"
+DENY = [
+    (r"\b(rm|rmdir|mv|cp|dd|truncate|chmod|chown|tee|touch|mkdir|ln|install|unlink|shred)\b", "changes files"),
+    (r"\bfind\b[^|;]*\s-(delete|exec|execdir|ok)\b", "changes files"),
+    (r"\bsed\b[^|;]*\s-i|\bperl\b[^|;]*\s-[a-z]*i", "edits a file in place"),
+    (GIT + r"(push|commit|reset|checkout|switch|merge|rebase|stash(?!\s+(list|show))|clean|tag(?!\s+(-l|--list))|"
+     r"branch\s+-[dDmM]|pull|fetch|add|apply|restore|revert|cherry-pick|config|rm|mv|am|gc|prune|update-ref|worktree)\b",
+     "changes git state"),
+    (r"\b(insert(\s+ignore)?\s+into|delete\s+from|drop\s+\w+|alter\s+\w+|(?<!show\s)create\s+(temporary\s+)?(table|database|schema|index|view|user)|"
+     r"truncate\s+(table\s+)?\w|grant\s|revoke\s|replace\s+into|load\s+data)\b", "writes to a database"),
+    (r"\bupdate\s+[\w.`\"]+(\s+as)?(\s+\w+)?\s+set\b", "writes to a database"),
+    (r"\b(mysql|psql|sqlite3)\b[^|;]*<", "runs a SQL file"),
+    (r"\bredis-cli\b[^|;]*\b(flushall|flushdb|del|set|hset|expire|rename)\b", "writes to redis"),
+    (r"\bartisan\s+(migrate|db:seed|db:wipe|queue:|schedule:run|cache:clear|config:cache|key:generate|down|up|optimize|"
+     r"storage:link|test|make:)", "changes app state"),
+    (r"(::|->)\s*(save|create|update|delete|destroy|insert|forceDelete|truncate|flush|forget|put|push|increment|decrement|"
+     r"sync|attach|detach|call|post|patch|dispatch|send)\s*\(", "calls a method that writes or sends"),
+    (r"\b(phpunit|pest|pytest|jest|vitest|mocha|rspec|go\s+test|cargo\s+test|npm\s+(run\s+)?test|yarn\s+test|mvn|gradle)\b",
+     "runs tests (they can reset the database)"),
+    (r"\b(npm|yarn|pnpm|pip|pip3|composer|brew|apt|apt-get|gem|cargo)\s+(install|add|remove|update|upgrade|i|ci|require)\b",
+     "installs or removes packages"),
+    (r"\b(curl|wget|http|https)\b[^|;]*\s(-X\s*|--request\s+|-[a-zA-Z]*X\s*)(POST|PUT|PATCH|DELETE)\b", "sends data over the network"),
+    (r"\bcurl\b[^|;]*\s(--data\S*|-d\S*|--form|-F\b|-T\b|--json|--upload-file|-o\b|-O\b|--output)", "sends data or writes a file"),
+    (r"\b(wget|scp|rsync|ssh|sftp|ftp|nc|ncat|telnet)\b", "calls another machine or copies files"),
+    (r"\bgh\s+(pr|issue|release|repo|api|workflow|run|secret|variable)\s+(?!list\b|view\b|status\b|diff\b|checks\b)\w+",
+     "changes GitHub state"),
+    (r"\bgh\s+api\b[^|;]*(-X|--method)\s*(POST|PUT|PATCH|DELETE)", "changes GitHub state"),
+    (r"\b(kill|pkill|killall|shutdown|reboot|sudo|su|launchctl|systemctl|crontab)\b", "changes the system"),
+    (r"\bdocker\s+(rm|rmi|stop|kill|run|exec|start|restart|compose\s+(down|up|rm|run|exec|restart|stop))\b", "changes containers"),
+    (r"(^|[;&|]\s*)(env|printenv|set|export)\s*($|[;&|])|\bcat\b[^|;]*\.env\b|\b(cat|less|head|tail)\b[^|;]*(id_rsa|\.pem|credentials|\.npmrc|\.netrc)",
+     "prints secrets"),
+    (r"\bconfig:show\b(?!\s+(app\.(name|env|timezone|locale)|queue\.default|cache\.default|mail\.default)\b)",
+     "prints config that can hold secrets (name one safe key)"),
+    (r"\bselect\s+\*", "SELECT * can print personal data (select the columns or a count)"),
+]
+REDIRECT = re.compile(r"(\d?>{1,2}|&>)\s*(?!&|/dev/null\b)\S")
+QUOTED = re.compile(r"'[^']*'|\"(\\.|[^\"\\])*\"")
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "mysql", "mariadb", "postgres", "pgsql", "db", "database", "redis"}
+URL_HOST = re.compile(r"\b(curl|http|https|wget)\b[^|;]*?\bhttps?://([^/:\s'\"]+)")
+SECRET_KEY = r"[\w.-]*(pass(word|wd)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|app[_-]?key|credential|auth|dsn|cookie|session)[\w.-]*"
+SECRETS = [
+    re.compile(r"(?i)([\"']?" + SECRET_KEY + r"[\"']?\s*(=|:|=>|\.{2,}|\s{2,})\s*)(?![\d\s]+$)(\S.*)$"),
+    re.compile(r"(?i)(\bauthorization\s*:\s*)(.*)$"),
+    re.compile(r"(?i)(\b(bearer|basic)\s+)(\S+)"),
+    re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)"),
+]
+MAX_LINES, MAX_CHARS = 200, 2000
+
+
+def mask(line):
+    line = SECRETS[3].sub(lambda m: m.group(1) + "***" + m.group(3), line)
+    line = SECRETS[1].sub(lambda m: m.group(1) + "***", line)
+    line = SECRETS[2].sub(lambda m: m.group(1) + "***", line)
+    return SECRETS[0].sub(lambda m: m.group(1) + "***", line)
+
+
+def refused(cmd):
+    out = []
+    for pat, why in DENY:
+        if re.search(pat, cmd, re.I):
+            out.append(why)
+    bare = QUOTED.sub("''", cmd)
+    if REDIRECT.search(bare):
+        out.append("writes to a file (> or >>)")
+    for m in URL_HOST.finditer(cmd):
+        if m.group(2).lower() not in LOCAL_HOSTS:
+            out.append("calls a host that is not local (%s)" % m.group(2))
+    return sorted(set(out))
+
+
+def read_env(path):
+    vals = {}
+    try:
+        with open(os.path.join(path, ".env"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^\s*(APP_ENV|DB_HOST|DB_CONNECTION|DB_URL|DATABASE_URL)\s*=\s*\"?([^\"#\s]*)", line)
+                if m and m.group(2):
+                    v = m.group(2)
+                    if m.group(1).endswith("URL"):      # keep only the host, never the URL
+                        h = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?(\[[^\]]+\]|[^:/?]+)", v, re.I)
+                        v = h.group(1).strip("[]") if h else "unparsed-url"
+                    vals[m.group(1)] = v
+    except OSError:
+        return None
+    return vals
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Run one read-only probe and save its output.")
+    ap.add_argument("--feature-dir"); ap.add_argument("--qid"); ap.add_argument("--repo")
+    ap.add_argument("--cmd"); ap.add_argument("--timeout", type=int, default=60)
+    ap.add_argument("--check", action="store_true"); ap.add_argument("--env", action="store_true")
+    ap.add_argument("--suffix", default="")
+    a = ap.parse_args()
+    if a.env:
+        if not a.repo or "=" not in a.repo:
+            sys.stderr.write("probe-run: --env needs --repo label=path\n"); return 2
+        v = read_env(os.path.expanduser(a.repo.split("=", 1)[1]))
+        if v is None:
+            print("ENV: no .env file · UNKNOWN"); return 0
+        hosts = [h.lower() for h in (v.get("DB_HOST", ""), v.get("DB_URL", ""), v.get("DATABASE_URL", "")) if h]
+        env = v.get("APP_ENV", "").lower()
+        if env in ("production", "prod", "staging") or any(h not in LOCAL_HOSTS for h in hosts):
+            verdict = "NOT LOCAL"
+        elif hosts or v.get("DB_CONNECTION", "").lower() == "sqlite":
+            verdict = "local"
+        else:
+            verdict = "UNKNOWN"
+        print("ENV: APP_ENV=%s · DB_CONNECTION=%s · DB hosts=%s · %s" % (
+            v.get("APP_ENV", "-"), v.get("DB_CONNECTION", "-"), ", ".join(hosts) or "-", verdict))
+        return 0
+    if not a.cmd:
+        sys.stderr.write("probe-run: --cmd is required\n"); return 2
+    bad = refused(a.cmd)
+    if bad:
+        print("PROBE REFUSED: %s" % "; ".join(bad)); return 3
+    if a.check:
+        print("PROBE CHECK: no deny-list match (this is not a proof that the command is read-only)"); return 0
+    if not (a.feature_dir and a.qid and a.repo) or "=" not in a.repo or not re.match(r"^Q-\d+$", a.qid):
+        sys.stderr.write("probe-run: --feature-dir, --qid Q-N and --repo label=path are required\n"); return 2
+    if a.suffix and not re.match(r"^[a-z0-9]+$", a.suffix):
+        sys.stderr.write("probe-run: --suffix must be lowercase letters and digits\n"); return 2
+    label, path = a.repo.split("=", 1)
+    path = os.path.expanduser(path)
+    if not os.path.isdir(path):
+        sys.stderr.write("probe-run: no folder %s\n" % path); return 2
+    outs = os.path.join(a.feature_dir, "outputs")
+    if not os.path.isdir(outs):
+        sys.stderr.write("probe-run: no folder %s\n" % outs); return 2
+    outdir = os.path.join(outs, "probes")
+    os.makedirs(outdir, exist_ok=True)
+    outp = os.path.join(outdir, "%s%s.txt" % (a.qid, "-" + a.suffix if a.suffix else ""))
+    if os.path.exists(outp):
+        sys.stderr.write("probe-run: %s exists; a second run needs a new --suffix\n" % outp); return 2
+    try:
+        sha = subprocess.run(["git", "-C", path, "rev-parse", "--short", "HEAD"], capture_output=True,
+                             text=True).stdout.strip() or "no-git"
+    except OSError:
+        sha = "no-git"
+    t0 = time.time()
+    status = None
+    try:
+        p = subprocess.Popen(["bash", "-c", a.cmd], cwd=path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            raw, _ = p.communicate(timeout=a.timeout)
+            status = p.returncode
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            raw, _ = p.communicate()
+            raw = (raw or b"") + ("\n[stopped after %ds]" % a.timeout).encode()
+    except OSError as e:
+        raw = ("not run: %s" % e).encode()
+        status = "not-run"
+    secs = round(time.time() - t0, 1)
+    lines = []
+    for l in raw.decode("utf-8", errors="replace").splitlines():
+        if len(l) > MAX_CHARS:
+            l = l[:MAX_CHARS] + " … [line cut]"
+        lines.append(mask(l))
+    if len(lines) > MAX_LINES:
+        lines = lines[:MAX_LINES] + ["… cut: %d more lines" % (len(lines) - MAX_LINES)]
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    code = "stopped" if status is None else status
+    head = "PROBE %s · exit %s · %ss · %s @ %s · %s" % (a.qid, code, secs, label, sha, now)
+    with open(outp, "x", encoding="utf-8") as fh:
+        fh.write(head + "\n$ " + mask(a.cmd) + "\n" + "\n".join(lines) + "\n")
+    print(head)
+    print("File: %s" % outp)
+    return 4 if status is None or status == "not-run" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

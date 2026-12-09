@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""
+route-signals — count the route facts that need no judgment, from typed CF-N lines.
+
+A typed fact line in outputs/code_facts.md (docs/requirement-module-design.md section 7.1):
+
+  - CF-3 · L2 · repo: backend · path: app/Http/Controllers/InviteController.php:42 · surface: endpoint · <fact> · consumers: frontend
+
+It counts only what the typed lines state: the repos named, and the contracts whose consumers include
+a repo other than the fact's own. What the change will touch is judged by req-clarify from the brief,
+not counted here.
+
+The line rule is in modules/codebase/scripts/facts.py, shared with code-facts. A fact that is not
+typed is listed in `untyped` and counts for nothing. A fact that a later fact replaces
+(`replaces CF-M`) is listed in `replaced` and counts for nothing. Repo names are compared without
+backticks and without case. `consumers: none` (or `-`, `n/a`, `unknown`) means no consumers.
+
+Usage:
+  route-signals --feature-dir D            prints one JSON object
+
+Exit: 0 ok · 2 no outputs/code_facts.md, or it is not readable.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                                "modules", "codebase", "scripts"))
+import facts as F  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Count route facts from typed CF-N lines.")
+    ap.add_argument("--feature-dir", required=True)
+    a = ap.parse_args()
+    p = os.path.join(a.feature_dir, "outputs", "code_facts.md")
+    try:
+        _, facts = F.read(p)
+    except (OSError, UnicodeDecodeError) as e:
+        sys.stderr.write("route-signals: cannot read %s: %s\n" % (p, e))
+        return 2
+    gone = F.replaced(facts)
+    repos, untyped, contracts, surfaces, counted = [], [], [], {}, 0
+    for f in facts:
+        cf = "CF-%d" % f["num"]
+        if not f["ok"]:
+            untyped.append(cf)
+            continue
+        if f["num"] in gone:
+            continue
+        counted += 1
+        for r in [f["repo"]] + f["consumers"]:
+            if r not in repos:
+                repos.append(r)
+        surfaces[f["surface"]] = surfaces.get(f["surface"], 0) + 1
+        other = [c for c in f["consumers"] if c != f["repo"]]
+        if other:
+            contracts.append({"fact": cf, "owner": f["repo"], "consumers": other})
+    print(json.dumps({
+        "facts": len(facts), "counted": counted, "replaced": sorted("CF-%d" % n for n in gone),
+        "repos": repos, "repo_count": len(repos),
+        "surfaces_cited": surfaces,
+        "cross_repo_contracts": contracts, "cross_repo_contract_count": len(contracts),
+        "untyped": untyped,
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

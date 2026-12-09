@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""
+qledger — the question ledger of a feature (outputs/questions.md).
+
+Used by the requirement module (req-clarify) and by every stage that asks questions
+(prd-refine, sdd-requirements, ...). Some questions only the PM can answer, and the answer may take
+days. So a question is a record with a machine-readable status, not a line of chat. Each question is
+one block:
+
+  ### Q-7 · open · blocking · <topic>
+  **Question:** …
+  **Why it matters:** …                     (optional)
+  **Recommended:** … (with the evidence, e.g. backend:app/Models/Job.php:88)
+  **Options:** A (recommended) | B | C       (optional)
+  **Answer:** —
+  **Answered by:** —
+  **Affects:** PRD-3                        (or a brief section, e.g. brief:7, before any PRD-N exists)
+  **Kind:** user | code | run               (optional; absent = user)
+  **Group:** answered | code | run | agent | user | pm   (optional; the group the caller proposed)
+  **Probe:** <command>                      (kind run only)
+
+Kind says who can answer: `user` a person, `code` reading the code, `run` running a probe. Group is
+the group the caller proposed (docs/requirement-module-design.md section 7). Answered by is free text;
+the sign-off list groups it by its first word: agent, user/you, PM, source, CF-.
+
+Status: open | answered | ask-pm | assumed. Weight: blocking | non-blocking.
+The author subagent appends new questions (status open). The orchestrator records answers with
+this tool, so the heading and fields are always edited the same way.
+
+Commands:
+  list [--status S] [--blocking] [--kind K] [--group G] [--unsorted]
+                                    one line per question; --unsorted: only questions with no
+                                    Group line yet: "Q-N status weight topic — question"
+  next-id                           the next free id
+  add --topic T --question Q --recommended R --affects IDS [--options O] [--why W] [--blocking]
+      [--origin B-5] [--kind K] [--group G] [--probe CMD]
+                                    append a new open question (e.g. from a reviewer's [question]
+                                    finding); prints its id. --recommended may be empty for kind
+                                    code or run
+  sort Q-N [--kind K] [--group G] [--probe CMD] [--recommended R] [--options O] [--affects IDS]
+           [--blocking | --non-blocking]
+                                    set the kind, group, probe, recommendation, affects or weight of
+                                    an open question (the caller); the status does not change. Group
+                                    code needs kind code, group run needs kind run; a question that
+                                    leaves kind run loses its probe; a user question needs a
+                                    recommendation
+  retarget Q-N --affects IDS        change what a question affects, in any status (an assumption
+                                    made at intake points to brief:N; the PRD later needs PRD-N)
+  answer Q-N --answer TEXT --by WHO status → answered
+  ask-pm Q-N                        status → ask-pm (waits for the PM)
+  assume Q-N --answer TEXT [--by WHO]
+                                    status → assumed (the assumption must go into the document's
+                                    Assumptions section); --by defaults to
+                                    "you — PM not yet confirmed"
+  render-pm [--out FILE]            the ask-pm questions as a message ready to send to the PM
+  gate                              exit 3 while any BLOCKING question is open or ask-pm; prints
+                                    each assumed question in full, grouped by who decided (they
+                                    must appear in the document's Assumptions section). A Kind or
+                                    Group value it does not know is MALFORMED and fails the gate
+
+Exit: 0 ok · 2 usage / unknown question / empty answer · 3 gate failed.
+"""
+import argparse
+import os
+import re
+import sys
+
+HEAD_RE = re.compile(r"^###\s+(Q-\d+)\s*·\s*([A-Za-z-]+)\s*·\s*([A-Za-z-]+)\s*·\s*(.*)$")
+ANY_Q_RE = re.compile(r"^###\s+(Q-\d+)\b")
+WEIGHTS = ("blocking", "non-blocking")
+STATUSES = ("open", "answered", "ask-pm", "assumed")
+KINDS = ("user", "code", "run")
+GROUPS = ("answered", "code", "run", "agent", "user", "pm")
+BY_GROUPS = (("agent", "agent"), ("user", "you"), ("you", "you"), ("pm", "PM"), ("source", "source"),
+             ("cf-", "code fact"))
+
+
+ASSUME_DEFAULT = "you — PM not yet confirmed"
+KIND_FOR_GROUP = {"code": "code", "run": "run"}
+
+
+def by_group(who):
+    w = who.strip().lower()
+    if w.startswith("assumed"):              # the old default "assumed — PM to confirm": the user
+        return "you"                         # chose the recommended answer; the PM has not confirmed
+    for prefix, name in BY_GROUPS:
+        if w.startswith(prefix):
+            return name
+    return "other"
+
+
+def die(msg, code=2):
+    sys.stderr.write("qledger: %s\n" % msg)
+    sys.exit(code)
+
+
+def load(path):
+    if not os.path.isfile(path):
+        # no ledger yet = no questions yet (prd-refine round 1); `add` creates the file
+        return ["# Questions", ""]
+    with open(path, encoding="utf-8") as fh:
+        return fh.read().splitlines()
+
+
+def blocks(lines):
+    """[(start, end, qid, status, weight, topic)] — end is exclusive.
+
+    Every `### Q-N` heading is a block. Status and weight are read case-insensitively; a heading
+    that does not have the `· status · weight · topic` shape, or names an unknown status or weight,
+    gets status "malformed" — it never vanishes (an unreadable blocking question would otherwise
+    pass the gate)."""
+    heads = [i for i, l in enumerate(lines) if ANY_Q_RE.match(l.strip())]
+    out = []
+    for n, i in enumerate(heads):
+        end = heads[n + 1] if n + 1 < len(heads) else len(lines)
+        line = lines[i].strip()
+        m = HEAD_RE.match(line)
+        if m and m.group(2).lower() in STATUSES and m.group(3).lower() in WEIGHTS:
+            out.append((i, end, m.group(1), m.group(2).lower(), m.group(3).lower(), m.group(4).strip()))
+        else:
+            qid = ANY_Q_RE.match(line).group(1)
+            out.append((i, end, qid, "malformed", "blocking", line))
+    return out
+
+
+def field(lines, start, end, name):
+    for l in lines[start:end]:
+        if l.startswith("**%s:**" % name):
+            return l[len("**%s:**" % name):].strip()
+    return ""
+
+
+def set_field(lines, start, end, name, value):
+    for i in range(start, end):
+        if lines[i].startswith("**%s:**" % name):
+            lines[i] = "**%s:** %s" % (name, value)
+            return end
+    # insert before the trailing blank lines of the block
+    j = end
+    while j > start + 1 and not lines[j - 1].strip():
+        j -= 1
+    lines.insert(j, "**%s:** %s" % (name, value))
+    return end + 1
+
+
+def del_field(lines, start, end, name):
+    for i in range(start, end):
+        if lines[i].startswith("**%s:**" % name):
+            del lines[i]
+            return end - 1
+    return end
+
+
+def bad_fields(lines, s, e):
+    """Kind / Group values a person wrote by hand that qledger does not know: never silently ignored."""
+    out = []
+    k = field(lines, s, e, "Kind")
+    if k and k.lower() not in KINDS:
+        out.append("Kind %r" % k)
+    g = field(lines, s, e, "Group")
+    if g and g.lower() not in GROUPS:
+        out.append("Group %r" % g)
+    return out
+
+
+def check_pair(kind, group):
+    want = KIND_FOR_GROUP.get(group or "")
+    if want and kind != want:
+        die("group %s needs kind %s (got kind %s)" % (group, want, kind))
+    if kind in ("code", "run") and group and group not in (kind, "answered"):
+        die("a %s question can only be in group %s or answered (got %s)" % (kind, kind, group))
+
+
+def find(lines, qid):
+    for b in blocks(lines):
+        if b[2] == qid:
+            return b
+    die("no question %s" % qid)
+
+
+def save(path, lines):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def set_status(lines, b, status):
+    start = b[0]
+    lines[start] = "### %s · %s · %s · %s" % (b[2], status, b[4], b[5])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="The question ledger of a feature (outputs/questions.md).")
+    ap.add_argument("--file", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pl = sub.add_parser("list"); pl.add_argument("--status", choices=STATUSES); pl.add_argument("--blocking", action="store_true")
+    pl.add_argument("--kind", choices=KINDS); pl.add_argument("--group", choices=GROUPS)
+    pl.add_argument("--unsorted", action="store_true")
+    sub.add_parser("next-id")
+    pn = sub.add_parser("add")
+    pn.add_argument("--topic", required=True); pn.add_argument("--question", required=True)
+    pn.add_argument("--recommended", default=""); pn.add_argument("--affects", required=True)
+    pn.add_argument("--options", default=""); pn.add_argument("--why", default="")
+    pn.add_argument("--blocking", action="store_true"); pn.add_argument("--origin", default="")
+    pn.add_argument("--kind", choices=KINDS, default="user"); pn.add_argument("--group", choices=GROUPS)
+    pn.add_argument("--probe", default="")
+    po = sub.add_parser("sort"); po.add_argument("qid")
+    po.add_argument("--kind", choices=KINDS); po.add_argument("--group", choices=GROUPS)
+    po.add_argument("--probe"); po.add_argument("--recommended"); po.add_argument("--affects")
+    po.add_argument("--options")
+    pt = sub.add_parser("retarget"); pt.add_argument("qid"); pt.add_argument("--affects", required=True)
+    wg = po.add_mutually_exclusive_group()
+    wg.add_argument("--blocking", action="store_true"); wg.add_argument("--non-blocking", action="store_true")
+    pa = sub.add_parser("answer"); pa.add_argument("qid"); pa.add_argument("--answer", required=True); pa.add_argument("--by", required=True)
+    pp = sub.add_parser("ask-pm"); pp.add_argument("qid")
+    ps = sub.add_parser("assume"); ps.add_argument("qid"); ps.add_argument("--answer", required=True)
+    ps.add_argument("--by", default="")
+    pr = sub.add_parser("render-pm"); pr.add_argument("--out")
+    sub.add_parser("gate")
+    a = ap.parse_args()
+
+    lines = load(a.file)
+    bs = blocks(lines)
+
+    if a.cmd == "list":
+        for (s, e, q, st, w, t) in bs:
+            if a.status and st != a.status:
+                continue
+            if a.blocking and w != "blocking":
+                continue
+            if a.kind and (field(lines, s, e, "Kind") or "user").lower() != a.kind:
+                continue
+            if a.group and field(lines, s, e, "Group").lower() != a.group:
+                continue
+            if a.unsorted and field(lines, s, e, "Group"):
+                continue
+            print("%s %s %s %s — %s" % (q, st, w, t, field(lines, s, e, "Question")))
+        return 0
+    if a.cmd == "next-id":
+        nums = [int(b[2].split("-")[1]) for b in bs]
+        print("Q-%d" % ((max(nums) if nums else 0) + 1))
+        return 0
+    if a.cmd == "add":
+        if not a.question.strip():
+            die("a question needs its text")
+        if not a.recommended.strip() and a.kind == "user":
+            die("a user question needs a recommended answer (only code and run questions may leave it empty)")
+        if a.probe.strip() and a.kind != "run":
+            die("--probe is only for a run question (--kind run)")
+        check_pair(a.kind, a.group)
+        nums = [int(b[2].split("-")[1]) for b in bs]
+        qid = "Q-%d" % ((max(nums) if nums else 0) + 1)
+        block = ["", "### %s · open · %s · %s" % (qid, "blocking" if a.blocking else "non-blocking", a.topic.strip()),
+                 "**Question:** %s" % a.question.strip()]
+        if a.why.strip():
+            block.append("**Why it matters:** %s" % a.why.strip())
+        block.append("**Recommended:** %s" % (a.recommended.strip() or "—"))
+        if a.options.strip():
+            block.append("**Options:** %s" % a.options.strip())
+        block += ["**Answer:** —", "**Answered by:** —", "**Affects:** %s" % a.affects.strip()]
+        if a.origin.strip():
+            block.append("**Origin:** %s" % a.origin.strip())
+        if a.kind != "user":
+            block.append("**Kind:** %s" % a.kind)
+        if a.group:
+            block.append("**Group:** %s" % a.group)
+        if a.probe.strip():
+            block.append("**Probe:** %s" % a.probe.strip())
+        while lines and not lines[-1].strip():
+            lines.pop()
+        save(a.file, lines + block)
+        print(qid)
+        return 0
+    if a.cmd in ("answer", "assume"):
+        if not a.answer.strip():
+            die("empty answer — record what was decided")
+        b = find(lines, a.qid)
+        if b[3] == "malformed":
+            die("%s has a heading qledger cannot read; fix it first" % a.qid)
+        status = "answered" if a.cmd == "answer" else "assumed"
+        end = set_field(lines, b[0], b[1], "Answer", a.answer.strip())
+        who = a.by if a.cmd == "answer" else (a.by.strip() or ASSUME_DEFAULT)
+        set_field(lines, b[0], end, "Answered by", who)
+        set_status(lines, b, status)
+        save(a.file, lines)
+        print("%s → %s" % (a.qid, status))
+        return 0
+    if a.cmd == "sort":
+        b = find(lines, a.qid)
+        if b[3] not in ("open", "malformed"):
+            die("%s is %s; only an open question can be sorted" % (a.qid, b[3]))
+        if b[3] == "malformed":
+            die("%s has a heading qledger cannot read; fix it first" % a.qid)
+        vals = {k: (v.strip() if isinstance(v, str) else v) for k, v in
+                (("Kind", a.kind), ("Group", a.group), ("Probe", a.probe), ("Recommended", a.recommended),
+                 ("Options", a.options), ("Affects", a.affects))}
+        vals = {k: v for k, v in vals.items() if v}
+        if not vals and not (a.blocking or a.non_blocking):
+            die("nothing to set: give --kind, --group, --probe, --recommended, --options, --affects or a weight")
+        kind = (vals.get("Kind") or field(lines, b[0], b[1], "Kind") or "user").lower()
+        group = (vals.get("Group") or field(lines, b[0], b[1], "Group") or "").lower()
+        if vals.get("Probe") and kind != "run":
+            die("--probe is only for a run question (--kind run)")
+        check_pair(kind, group)
+        rec = vals.get("Recommended") or field(lines, b[0], b[1], "Recommended")
+        if kind == "user" and rec in ("", "—"):
+            die("a user question needs a recommendation: pass --recommended")
+        end = b[1]
+        if kind != "run":
+            end = del_field(lines, b[0], end, "Probe")
+        if kind == "user" and "Kind" in vals:
+            end = del_field(lines, b[0], end, "Kind")
+            vals.pop("Kind")
+        for name, value in vals.items():
+            end = set_field(lines, b[0], end, name, value)
+        if a.blocking or a.non_blocking:
+            weight = "blocking" if a.blocking else "non-blocking"
+            lines[b[0]] = "### %s · %s · %s · %s" % (b[2], b[3], weight, b[5])
+        save(a.file, lines)
+        print("%s sorted" % a.qid)
+        return 0
+    if a.cmd == "retarget":
+        if not a.affects.strip():
+            die("--affects needs a value")
+        b = find(lines, a.qid)
+        if b[3] == "malformed":
+            die("%s has a heading qledger cannot read; fix it first" % a.qid)
+        set_field(lines, b[0], b[1], "Affects", a.affects.strip())
+        save(a.file, lines)
+        print("%s → affects %s" % (a.qid, a.affects.strip()))
+        return 0
+    if a.cmd == "ask-pm":
+        b = find(lines, a.qid)
+        if b[3] == "malformed":
+            die("%s has a heading qledger cannot read; fix it first" % a.qid)
+        set_status(lines, b, "ask-pm")
+        save(a.file, lines)
+        print("%s → ask-pm" % a.qid)
+        return 0
+    if a.cmd == "render-pm":
+        out = ["Hi — a few questions before we finalize the document. Each has our recommendation; "
+               "a short answer per question is enough.", ""]
+        n = 0
+        for (s, e, q, st, w, t) in bs:
+            if st != "ask-pm":
+                continue
+            n += 1
+            out.append("%d. **%s** (%s) %s" % (n, q, t, field(lines, s, e, "Question")))
+            why = field(lines, s, e, "Why it matters")
+            if why:
+                out.append("   - Why it matters: %s" % why)
+            opts = field(lines, s, e, "Options")
+            if opts:
+                out.append("   - Options: %s" % opts)
+            out.append("   - Recommended: %s" % field(lines, s, e, "Recommended"))
+            out.append("")
+        if not n:
+            out = ["No questions are waiting for the PM."]
+        text = "\n".join(out).rstrip() + "\n"
+        if a.out:
+            with open(a.out, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print("wrote %s (%d question%s)" % (a.out, n, "" if n == 1 else "s"))
+        else:
+            sys.stdout.write(text)
+        return 0
+    # gate
+    blocking = [(q, st) for (s, e, q, st, w, t) in bs if w == "blocking" and st in ("open", "ask-pm")]
+    malformed = [(q, t) for (s, e, q, st, w, t) in bs if st == "malformed"]
+    badvals = [(q, bad_fields(lines, s, e)) for (s, e, q, st, w, t) in bs if st != "malformed"]
+    badvals = [(q, b) for (q, b) in badvals if b]
+    assumed = [(s, e, q) for (s, e, q, st, w, t) in bs if st == "assumed"]
+    for q, st in blocking:
+        print("BLOCKING %s: %s" % (st, q))
+    for q, t in malformed:
+        print("MALFORMED: %s — %r; use `### Q-N · open|answered|ask-pm|assumed · blocking|non-blocking · topic`"
+              % (q, t))
+    for q, b in badvals:
+        print("MALFORMED: %s — unknown %s; Kind is user|code|run, Group is %s" % (q, ", ".join(b), "|".join(GROUPS)))
+    blocking = blocking + malformed + badvals
+    if assumed:
+        print("assumed: %s — each must appear in the document's Assumptions section"
+              % ", ".join(q for (s, e, q) in assumed))
+        groups = {}
+        for (s, e, q) in assumed:
+            who = field(lines, s, e, "Answered by")
+            groups.setdefault(by_group(who), []).append((s, e, q, who))
+        for name in sorted(groups):
+            print("ASSUMED by %s:" % name)
+            for (s, e, q, who) in groups[name]:
+                print("  %s: %s → %s (by %s; affects %s)" % (
+                    q, field(lines, s, e, "Question"), field(lines, s, e, "Answer"), who,
+                    field(lines, s, e, "Affects") or "—"))
+    print("GATE: %s" % ("FAIL (exit 3)" if blocking else "OK"))
+    return 3 if blocking else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

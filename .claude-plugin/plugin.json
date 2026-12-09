@@ -1,0 +1,8 @@
+{
+  "name": "eureka",
+  "version": "0.5.0",
+  "description": "Agora SDLC skill suites: fix (defects), sdd (one repo, the default) and prd (a PRD across several repos), with an outside reviewer and an orchestrator. Also bundles jira-to-agora, artifact-export, confluence-publish and codex-review.",
+  "author": {
+    "name": "daniel.yan"
+  }
+}

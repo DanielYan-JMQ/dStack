@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""
+repo-set — check one repo of the working set and record it in the feature's agora.json `repos`.
+
+The bigger skill asks the person for each repo (a label, a path, a base branch); this script only
+checks and records. The first entry is the primary repo, which holds docs/agora/.
+
+The path is stored as an absolute path, so every later reader finds the same folder.
+
+Checks: the path is a git repository; the base ref exists there when given; the label is lowercase
+words joined by '-'. An entry with the same label is replaced; its place in the list stays.
+
+Usage:
+  repo-set --feature-dir D --label backend --path ../api [--base origin/main]
+  repo-set --feature-dir D --list
+
+Exit: 0 recorded · 2 usage, no agora.json · 3 a check failed.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Check and record one repo of the working set.")
+    ap.add_argument("--feature-dir", required=True)
+    ap.add_argument("--label"); ap.add_argument("--path"); ap.add_argument("--base", default="")
+    ap.add_argument("--list", action="store_true")
+    a = ap.parse_args()
+    p = os.path.join(a.feature_dir, "agora.json")
+    try:
+        data = json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        sys.stderr.write("repo-set: cannot read %s: %s\n" % (p, e)); return 2
+    repos = data.get("repos") or []
+    if a.list:
+        for r in repos:
+            print("%s=%s%s" % (r.get("label"), r.get("path"), (" @ " + r["base_ref"]) if r.get("base_ref") else ""))
+        return 0
+    if not a.label or not a.path:
+        sys.stderr.write("repo-set: --label and --path are required\n"); return 2
+    if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", a.label):
+        sys.stderr.write("repo-set: the label must be lowercase words joined by '-'\n"); return 3
+    path = os.path.expanduser(a.path)
+    r = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write("repo-set: %s is not a git repository\n" % a.path); return 3
+    if a.base:
+        r = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", a.base + "^{commit}"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.stderr.write("repo-set: base %s does not exist in %s (fetch it first?)\n" % (a.base, a.path)); return 3
+    entry = {"label": a.label, "path": os.path.realpath(path), "base_ref": a.base}
+    for i, old in enumerate(repos):
+        if old.get("label") == a.label:
+            repos[i] = entry; break
+    else:
+        repos.append(entry)
+    data["repos"] = repos
+    fd, tmp = tempfile.mkstemp(prefix=".agora.", suffix=".tmp", dir=os.path.dirname(p) or ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False); fh.write("\n")
+    os.replace(tmp, p)
+    print("REPO SET: %s=%s%s (%d in the working set)" % (a.label, a.path, (" @ " + a.base) if a.base else "", len(repos)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
